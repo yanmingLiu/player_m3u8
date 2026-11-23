@@ -151,8 +151,9 @@ final class M3u8DiskCachePrefetcher {
     let task = currentTask
     lock.unlock()
     task?.cancel()
+    let quality = normalizeQuality(qualityProvider())
     queue.async { [weak self] in
-      self?.cacheVod(startPositionMs: max(positionMs, 0), generation: taskGeneration)
+      self?.cacheVod(startPositionMs: max(positionMs, 0), generation: taskGeneration, quality: quality)
     }
   }
 
@@ -164,18 +165,17 @@ final class M3u8DiskCachePrefetcher {
     let task = currentTask
     lock.unlock()
     task?.cancel()
-    sendStatusEvent("cancelled")
+    if taskId != nil { sendStatusEvent("cancelled") }
   }
 
-  private func cacheVod(startPositionMs: Int64, generation taskGeneration: Int) {
+  private func cacheVod(startPositionMs: Int64, generation taskGeneration: Int, quality selectedQuality: [String: Any]) {
     do {
-      let selectedQuality = normalizeQuality(qualityProvider())
       let selectedQualityKey = qualityKey(selectedQuality)
       let playlist: Playlist
       if let cachedPlaylist = self.playlist, playlistQualityKey == selectedQualityKey {
         playlist = cachedPlaylist
       } else {
-        playlist = try loadPlaylist(url: url, selectedQuality: selectedQuality)
+        playlist = try loadPlaylist(url: url, selectedQuality: selectedQuality, generation: taskGeneration)
         self.playlist = playlist
         playlistQualityKey = selectedQualityKey
       }
@@ -268,6 +268,7 @@ final class M3u8DiskCachePrefetcher {
       let playlist = try loadPlaylist(
         url: audioUrl,
         selectedQuality: Self.autoQuality(),
+        generation: taskGeneration,
         headers: useHeaders
       )
       for resource in playlist.resources {
@@ -286,10 +287,11 @@ final class M3u8DiskCachePrefetcher {
   private func loadPlaylist(
     url playlistUrl: URL,
     selectedQuality: [String: Any],
+    generation taskGeneration: Int,
     depth: Int = 0,
     headers: [String: String]? = nil
   ) throws -> Playlist {
-    guard !isCancelled, depth <= 3 else {
+    guard isCurrent(taskGeneration), depth <= 3 else {
       return Playlist(segments: [], resources: [], durationMs: 0, quality: selectedQuality)
     }
 
@@ -298,8 +300,8 @@ final class M3u8DiskCachePrefetcher {
       for: playlistUrl,
       headers: useHeaders,
       cacheKey: cacheKey,
-      taskObserver: { [weak self] task in self?.setCurrentTask(task) },
-      isCancelled: { [weak self] in self?.isCancelled ?? true }
+      taskObserver: { [weak self] task in self?.setCurrentTask(task, generation: taskGeneration) },
+      isCancelled: { [weak self] in self?.isCurrent(taskGeneration) != true }
     )
     guard let text = String(data: data, encoding: .utf8) else {
       return Playlist(segments: [], resources: [], durationMs: 0, quality: selectedQuality)
@@ -370,7 +372,9 @@ final class M3u8DiskCachePrefetcher {
       let playlist = try loadPlaylist(
         url: childPlaylist.url,
         selectedQuality: childPlaylist.quality,
-        depth: depth + 1
+        generation: taskGeneration,
+        depth: depth + 1,
+        headers: useHeaders
       )
       if !playlist.segments.isEmpty {
         return playlist
@@ -418,7 +422,7 @@ final class M3u8DiskCachePrefetcher {
       url: url,
       headers: useHeaders,
       cacheKey: cacheKey,
-      taskObserver: { [weak self] task in self?.setCurrentTask(task) },
+      taskObserver: { [weak self] task in self?.setCurrentTask(task, generation: taskGeneration) },
       isCancelled: { [weak self] in
         guard let self else { return true }
         return !self.isCurrent(taskGeneration)
@@ -612,22 +616,18 @@ final class M3u8DiskCachePrefetcher {
     lastBytesSampleAt = now
   }
 
-  private var isCancelled: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return cancelled
-  }
-
   private func isCurrent(_ taskGeneration: Int) -> Bool {
     lock.lock()
     defer { lock.unlock() }
     return !cancelled && generation == taskGeneration
   }
 
-  private func setCurrentTask(_ task: URLSessionTask?) {
+  private func setCurrentTask(_ task: URLSessionTask?, generation taskGeneration: Int) {
     lock.lock()
-    currentTask = task
+    let active = !cancelled && generation == taskGeneration
+    if active { currentTask = task }
     lock.unlock()
+    if !active { task?.cancel() }
   }
 
   private func parseStreamInfQuality(_ line: String) -> [String: Any] {

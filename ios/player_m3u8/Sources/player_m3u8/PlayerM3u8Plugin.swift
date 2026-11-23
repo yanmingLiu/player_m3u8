@@ -12,6 +12,10 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private var maxConcurrentPrecacheTasks = 2
   private let volumeView = MPVolumeView(frame: .zero)
   private var volumeSlider: UISlider?
+  #if targetEnvironment(simulator)
+  // Simulator can return its default brightness after accepting a write.
+  private var simulatedBrightness: Double?
+  #endif
   private var volumeObservation: NSKeyValueObservation?
 
   public static func register(with registrar: FlutterPluginRegistrar) {
@@ -171,7 +175,11 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         result(nil)
       }
     case "getScreenBrightness":
+      #if targetEnvironment(simulator)
+      result(simulatedBrightness ?? Double(UIScreen.main.brightness))
+      #else
       result(Double(UIScreen.main.brightness))
+      #endif
     case "setScreenBrightness":
       guard
         let arguments = call.arguments as? [String: Any],
@@ -189,6 +197,9 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         )
         return
       }
+      #if targetEnvironment(simulator)
+      simulatedBrightness = brightness.doubleValue
+      #endif
       UIScreen.main.brightness = CGFloat(brightness.doubleValue)
       result(nil)
     case "setSubtitle":

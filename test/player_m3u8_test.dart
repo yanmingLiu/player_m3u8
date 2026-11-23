@@ -19,6 +19,7 @@ class FakePlayerM3u8Platform extends PlayerM3u8Platform
   @override
   Stream<M3u8CacheEvent> get cacheEvents => cacheEventController.stream;
 
+  Completer<int>? delayedCreate;
   int nextPlayerId = 7;
   int? createdPlayerId;
   M3u8Source? createdSource;
@@ -80,6 +81,9 @@ class FakePlayerM3u8Platform extends PlayerM3u8Platform
     this.subtitles = subtitles;
     this.selectedSubtitleId = selectedSubtitleId;
     this.selectedAudioTrackId = selectedAudioTrackId;
+    final delayed = delayedCreate;
+    delayedCreate = null;
+    if (delayed != null) return delayed.future;
     createdPlayerId = nextPlayerId;
     return nextPlayerId++;
   }
@@ -709,6 +713,41 @@ void main() {
       await platform.eventController.close();
     },
   );
+
+  test('dispose releases a player returned after teardown', () async {
+    final platform = FakePlayerM3u8Platform();
+    final delayed = platform.delayedCreate = Completer<int>();
+    final controller = M3u8PlayerController(platform: platform);
+    final creation = controller.initialize(
+      source: M3u8Source(videoUrl: 'https://example.com/a.m3u8'),
+      autoPlay: true,
+    );
+    controller.dispose();
+    delayed.complete(21);
+    await creation;
+    expect(platform.disposedPlayerId, 21);
+    expect(controller.playerId, isNull);
+    expect(platform.playedPlayerId, isNull);
+  });
+
+  test('late initialization releases A and preserves source B', () async {
+    final platform = FakePlayerM3u8Platform();
+    final delayed = platform.delayedCreate = Completer<int>();
+    final controller = M3u8PlayerController(platform: platform);
+    final creation = controller.initialize(
+      source: M3u8Source(videoUrl: 'https://example.com/a.m3u8'),
+      autoPlay: true,
+    );
+    final next = M3u8Source(videoUrl: 'https://example.com/b.m3u8');
+    await controller.setSource(next);
+    delayed.complete(21);
+    await creation;
+    expect(platform.disposedPlayerId, 21);
+    expect(controller.playerId, 7);
+    expect(controller.source, next);
+    expect(platform.playedPlayerId, isNull);
+    controller.dispose();
+  });
 
   test('controller guards invalid lifecycle operations', () async {
     final platform = FakePlayerM3u8Platform();

@@ -1,3 +1,19 @@
+## 0.1.8
+
+### 中文
+
+- 修复初始化与切源或销毁重叠时旧播放器未释放的问题。
+- iOS 自动识别网络 `.m3u8`，当前 HLS 视频暂停后继续磁盘预取，seek 后优先下载目标分片。修复单文件预缓存取消后仍报告完成的问题。
+- Android 从 Media3 已加载的视频轨道获取清晰度，避免初始化时在主线程读取播放列表。HLS 任务快照保留已上报的进度。
+- 修复点击显示和隐藏控制层后亮度回退的问题，并让 iOS 模拟器的连续亮度手势从上次调整值继续。
+
+### English
+
+- Release players whose creation finishes after disposal or a source switch.
+- Recognize network `.m3u8` URLs on iOS, continue HLS disk prefetch while paused, and prioritize the target segment after a seek. Prevent cancelled progressive downloads from reporting completion.
+- Read Android quality options from loaded Media3 tracks without fetching the playlist on the main thread. Preserve reported progress in HLS task snapshots.
+- Preserve gesture brightness when playback controls toggle and across successive adjustments on the iOS simulator.
+
 ## 0.1.7
 
 ### 中文

@@ -104,17 +104,10 @@ internal class M3u8DiskCachePrefetcher(
         }
         if (positionMs != null) {
             nextStartPositionMs = positionMs.coerceAtLeast(0L)
+            latestProgress = mapOf("diskCachePosition" to nextStartPositionMs)
         }
         status = "queued"
-        sendDiskCacheProgress(
-            diskCacheStartMs = 0L,
-            diskCachePositionMs = nextStartPositionMs,
-            durationMs = 0L,
-            isComplete = false,
-            force = true,
-            taskGeneration = generation.get(),
-            quality = normalizedQuality(qualityProvider()),
-        )
+        sendStatusEvent("progress")
     }
 
     override fun pause() {
@@ -140,6 +133,8 @@ internal class M3u8DiskCachePrefetcher(
         sendStatusEvent("cancelled")
     }
 
+    private var latestProgress: Map<String, Any?> = emptyMap()
+
     override fun snapshot(): Map<String, Any?> {
         return baseEvent(
             eventName = if (status == "completed") "completed" else "progress",
@@ -149,7 +144,7 @@ internal class M3u8DiskCachePrefetcher(
             percent = 0.0,
             isComplete = status == "completed",
             quality = normalizedQuality(qualityProvider()),
-        )
+        ) + latestProgress
     }
 
     private fun cacheVod(startPositionMs: Long, taskGeneration: Int) {
@@ -561,6 +556,10 @@ internal class M3u8DiskCachePrefetcher(
         )
         mainHandler.post {
             if (isCurrent(taskGeneration)) {
+                latestProgress = event.filterKeys {
+                    it == "duration" || it == "diskCacheStartPosition" ||
+                        it == "diskCachePosition" || it == "diskCachePercent"
+                }
                 eventSinkProvider()?.success(event)
             }
         }
@@ -670,15 +669,7 @@ internal class M3u8DiskCachePrefetcher(
     }
 
     private fun sendStatusEvent(eventName: String) {
-        val event = baseEvent(
-            eventName = eventName,
-            diskCacheStartMs = 0L,
-            diskCachePositionMs = 0L,
-            durationMs = 0L,
-            percent = 0.0,
-            isComplete = status == "completed",
-            quality = normalizedQuality(qualityProvider()),
-        )
+        val event = snapshot() + ("event" to eventName)
         mainHandler.post {
             eventSinkProvider()?.success(event)
         }

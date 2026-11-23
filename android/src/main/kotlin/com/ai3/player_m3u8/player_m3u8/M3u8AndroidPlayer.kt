@@ -21,12 +21,9 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
-import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.exoplayer.upstream.ParsingLoadable
 import io.flutter.plugin.common.EventChannel
 import io.flutter.view.TextureRegistry
 
@@ -120,11 +117,6 @@ class M3u8AndroidPlayer(
                     "device=${Build.MANUFACTURER}/${Build.MODEL} sdk=${Build.VERSION.SDK_INT}",
             )
             surfaceProducer.setCallback(this)
-            if (isHlsSource) {
-                loadAvailableQualities()
-            } else {
-                availableQualities = emptyList()
-            }
             createPlayer()
             diskCachePrefetcher?.restartFrom(initialPositionMs)
             mainHandler.post(progressRunnable)
@@ -356,6 +348,15 @@ class M3u8AndroidPlayer(
     }
 
     override fun onTracksChanged(tracks: Tracks) {
+        if (isHlsSource) {
+            availableQualities = tracks.groups.filter { it.type() == C.TRACK_TYPE_VIDEO }
+                .flatMap { group -> (0 until group.length).map { group.getTrackFormat(it) } }
+                .filter { it.height > 0 || it.width > 0 || it.bitrate > 0 }
+                .map { qualityPayload(it.width, it.height, it.bitrate) }
+                .distinctBy { it["id"] }
+                .sortedWith(compareByDescending<Map<String, Any?>> { it["height"] as? Int ?: 0 }
+                    .thenByDescending { it["bitrate"] as? Int ?: 0 })
+        }
         videoBitrate = tracks.groups
             .flatMap { group ->
                 (0 until group.length)
@@ -527,47 +528,6 @@ class M3u8AndroidPlayer(
         logInfo("prepare playerId=${surfaceProducer.id()} source=$sourceDebugId")
     }
 
-    private fun loadAvailableQualities() {
-        if (!isHlsSource) {
-            availableQualities = emptyList()
-            return
-        }
-        try {
-            val dataSource = M3u8CacheManager.mediaDataSourceFactory(context, videoHeaders, cacheKey)
-                .createDataSource()
-            val playlist = ParsingLoadable.load(
-                dataSource,
-                HlsPlaylistParser(),
-                Uri.parse(videoUrl),
-                C.DATA_TYPE_MANIFEST,
-            )
-            availableQualities = when (playlist) {
-                is HlsMultivariantPlaylist -> playlist.variants
-                    .map { it.format }
-                    .filter { format ->
-                        format.height > 0 || format.width > 0 || format.bitrate > 0
-                    }
-                    .map { format ->
-                        qualityPayload(
-                            width = format.width.coerceAtLeast(0),
-                            height = format.height.coerceAtLeast(0),
-                            bitrate = format.bitrate.coerceAtLeast(0),
-                        )
-                    }
-                    .distinctBy { it["id"] }
-                    .sortedWith(
-                        compareByDescending<Map<String, Any?>> {
-                            it["height"] as? Int ?: 0
-                        }.thenByDescending {
-                            it["bitrate"] as? Int ?: 0
-                        },
-                    )
-                else -> emptyList()
-            }
-        } catch (_: Throwable) {
-            availableQualities = emptyList()
-        }
-    }
 
     private fun applySelectedQuality(selector: DefaultTrackSelector? = trackSelector) {
         val currentSelector = selector ?: return

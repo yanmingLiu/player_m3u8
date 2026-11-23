@@ -25,8 +25,8 @@ enum M3u8SourceType {
       return self
     case .auto:
       switch url.pathExtension.lowercased() {
-      case "mp4", "mov":
-        return .progressive
+      case "m3u8":
+        return .hls
       default:
         return .progressive
       }
@@ -244,7 +244,16 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
       let seconds = Double(initialPositionMs) / 1000.0
       player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
     }
-    diskCachePrefetcher = nil
+    if resolvedSourceType == .hls, ["http", "https"].contains(videoUrl.scheme?.lowercased() ?? "") {
+      diskCachePrefetcher = M3u8DiskCachePrefetcher(
+        url: videoUrl, headers: videoHeaders, cacheKey: cacheKey,
+        playerIdProvider: { [weak self] in self?.textureId ?? -1 },
+        eventSinkProvider: eventSinkProvider,
+        qualityProvider: { [weak self] in self?.selectedQuality ?? Self.autoQuality() },
+        audioUrl: audioUrl, audioHeaders: effectiveAudioHeaders
+      )
+      diskCachePrefetcher?.restart(from: initialPositionMs)
+    }
     playerItem.add(videoOutput)
     videoOutput.setDelegate(self, queue: DispatchQueue.main)
     videoOutput.requestNotificationOfMediaDataChange(withAdvanceInterval: 0.03)
@@ -270,6 +279,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
 
   func seek(to positionMs: Int64) {
     guard !disposed else { return }
+    diskCachePrefetcher?.restart(from: positionMs)
     let seconds = Double(max(positionMs, 0)) / 1000.0
     player.seek(
       to: CMTime(seconds: seconds, preferredTimescale: 600),
@@ -294,6 +304,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     qualitySwitchCount += 1
     let position = player.currentTime()
     let shouldPlay = player.rate > 0
+    diskCachePrefetcher?.restart(from: position.seconds.isFinite ? Int64(position.seconds * 1000) : 0)
     replacePlayerItem()
     player.seek(to: position) { [weak self] _ in
       if shouldPlay {

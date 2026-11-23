@@ -37,6 +37,7 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
   String? _selectedAudioTrackId;
   bool _wasPlayingBeforeLastError = false;
   bool _disposed = false;
+  int _sourceGeneration = 0;
   bool _isChangingSource = false;
 
   int? get playerId => _playerId;
@@ -149,6 +150,7 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     if (_isChangingSource) {
       throw StateError('M3u8PlayerController is already changing source.');
     }
+    ++_sourceGeneration;
     _isChangingSource = true;
     try {
       final previousPlayerId = _playerId;
@@ -316,6 +318,7 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     final retryPosition = initialPosition ?? value.position;
     final shouldResumePlayback = value.isPlaying || _wasPlayingBeforeLastError;
     _debugAssertValidPosition(retryPosition);
+    ++_sourceGeneration;
     _isChangingSource = true;
     try {
       final previousPlayerId = _playerId;
@@ -370,6 +373,8 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     required List<M3u8SubtitleTrack> subtitles,
     required String? selectedSubtitleId,
   }) async {
+    if (_disposed) return;
+    final generation = ++_sourceGeneration;
     _ensureEventSubscription();
     try {
       final playerId = await _platform.create(
@@ -383,12 +388,17 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
         selectedSubtitleId: selectedSubtitleId,
         selectedAudioTrackId: _selectedAudioTrackId,
       );
+      if (_disposed || generation != _sourceGeneration) {
+        await _platform.disposePlayer(playerId);
+        return;
+      }
       _playerId = playerId;
       _flushPendingEventsFor(playerId);
     } catch (_) {
-      if (_playerId == null) {
-        await _eventSubscription?.cancel();
+      if (generation == _sourceGeneration && _playerId == null) {
+        final subscription = _eventSubscription;
         _eventSubscription = null;
+        await subscription?.cancel();
       }
       rethrow;
     }

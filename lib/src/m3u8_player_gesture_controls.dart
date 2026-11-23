@@ -245,21 +245,23 @@ class _M3u8PlayerGestureControlsState extends State<M3u8PlayerGestureControls> {
       seekSensitivity: widget.config.seekSensitivity,
       verticalSensitivity: widget.config.verticalSensitivity,
     );
-    if (widget.config.brightnessEnabled) {
-      unawaited(_refreshStartBrightness(event.localPosition, size));
+    if (widget.config.brightnessEnabled && _calculator!.isLeftSide) {
+      unawaited(_refreshStartBrightness(event, size));
     }
   }
 
-  Future<void> _refreshStartBrightness(Offset startPosition, Size size) async {
+  Future<void> _refreshStartBrightness(
+    PointerDownEvent event,
+    Size size,
+  ) async {
     final brightness = await _safeGetBrightness();
-    _lastBrightness = brightness;
-    if (!mounted || _axis != null) {
+    if (!mounted || _activePointer != event.pointer || _axis != null) {
       return;
     }
     final currentValue = widget.controller.value;
     _calculator = M3u8GestureDragCalculator(
       size: size,
-      startPosition: startPosition,
+      startPosition: event.localPosition,
       startPlaybackPosition: currentValue.position,
       duration: currentValue.duration,
       startBrightness: brightness,
@@ -376,7 +378,7 @@ class _M3u8PlayerGestureControlsState extends State<M3u8PlayerGestureControls> {
     try {
       return await M3u8ScreenBrightness.get();
     } catch (_) {
-      return 0.5;
+      return _lastBrightness;
     }
   }
 }

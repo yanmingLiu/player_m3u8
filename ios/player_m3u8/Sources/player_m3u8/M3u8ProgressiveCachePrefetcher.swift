@@ -14,7 +14,8 @@ final class M3u8ProgressiveCachePrefetcher {
   private let onFinished: (() -> Void)?
   private let cacheManager: M3u8IosCacheManager
   private let queue = DispatchQueue(label: "player_m3u8_progressive_cache")
-  private let lock = NSLock()
+  private let lock = NSRecursiveLock()
+  private var generation = 0
 
   private var status = "queued"
   private var cancelled = false
@@ -61,7 +62,7 @@ final class M3u8ProgressiveCachePrefetcher {
 
   func markQueued() {
     lock.lock()
-    let shouldUpdate = !cancelled
+    let shouldUpdate = !cancelled && status != "completed" && status != "error"
     if shouldUpdate {
       status = "queued"
     }
@@ -76,14 +77,20 @@ final class M3u8ProgressiveCachePrefetcher {
     if shouldStart {
       status = "running"
     }
+    let run = generation
     lock.unlock()
     guard shouldStart else { return }
     sendEvent("progress")
-    queue.async { [weak self] in self?.cache() }
+    queue.async { [weak self] in self?.cache(run: run) }
   }
 
   func pause() {
     lock.lock()
+    guard !cancelled, status != "completed", status != "error" else {
+      lock.unlock()
+      return
+    }
+    generation += 1
     status = "paused"
     let task = currentTask
     lock.unlock()
@@ -97,6 +104,11 @@ final class M3u8ProgressiveCachePrefetcher {
 
   func cancel() {
     lock.lock()
+    guard !cancelled, status != "completed", status != "error" else {
+      lock.unlock()
+      return
+    }
+    generation += 1
     cancelled = true
     status = "cancelled"
     let task = currentTask
@@ -106,7 +118,9 @@ final class M3u8ProgressiveCachePrefetcher {
   }
 
   func snapshot() -> [String: Any] {
-    [
+    lock.lock()
+    defer { lock.unlock() }
+    return [
       "playerId": -1,
       "event": status == "completed" ? "completed" : "progress",
       "taskId": taskId,
@@ -131,26 +145,36 @@ final class M3u8ProgressiveCachePrefetcher {
     ]
   }
 
-  private func cache() {
+  private func cache(run: Int) {
     var attempt = 0
-    while isRunning {
+    while isCurrent(run) {
       do {
+        lock.lock()
         if cacheManager.cachedFileIfExists(for: url, headers: headers, cacheKey: cacheKey) != nil {
           cacheHitCount += 1
         } else {
           networkFetchCount += 1
         }
+        lock.unlock()
         let file = try cacheManager.ensureCached(
           url: url,
           headers: headers,
           cacheKey: cacheKey,
           taskObserver: { [weak self] task in
-            self?.lock.lock()
-            self?.currentTask = task
-            self?.lock.unlock()
+            guard let self else { return }
+            self.lock.lock()
+            if self.isCurrent(run) {
+              self.currentTask = task
+            } else {
+              task?.cancel()
+            }
+            self.lock.unlock()
           },
-          isCancelled: { [weak self] in !(self?.isRunningLocked ?? false) }
+          isCancelled: { [weak self] in !(self?.isCurrent(run) ?? false) }
         )
+        lock.lock()
+        defer { lock.unlock() }
+        guard isCurrent(run) else { return }
         bytesCached = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         bytesTotal = max(bytesTotal, bytesCached)
         status = "completed"
@@ -158,21 +182,29 @@ final class M3u8ProgressiveCachePrefetcher {
         DispatchQueue.main.async { [weak self] in self?.onFinished?() }
         return
       } catch {
-        if !isRunning { return }
+        lock.lock()
+        guard isCurrent(run) else {
+          lock.unlock()
+          return
+        }
         if attempt >= maxRetries {
           status = "error"
           sendEvent("error", error: error)
+          lock.unlock()
           DispatchQueue.main.async { [weak self] in self?.onFinished?() }
           return
         }
         attempt += 1
         retryCount = attempt
+        lock.unlock()
         Thread.sleep(forTimeInterval: min(Double(attempt) * 0.2, 1.0))
       }
     }
   }
 
   private func sendEvent(_ eventName: String, error: Error? = nil) {
+    lock.lock()
+    defer { lock.unlock() }
     updateSpeed()
     var event = snapshot()
     event["event"] = eventName
@@ -200,6 +232,12 @@ final class M3u8ProgressiveCachePrefetcher {
     downloadSpeedBytesPerSecond = max(Int64(Double(delta) / elapsed), 0)
     lastBytesSample = bytesCached
     lastBytesSampleAt = now
+  }
+
+  private func isCurrent(_ run: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return generation == run && !cancelled && status == "running"
   }
 
   private var isRunningLocked: Bool {

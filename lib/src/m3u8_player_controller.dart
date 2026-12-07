@@ -38,9 +38,15 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
   bool _wasPlayingBeforeLastError = false;
   bool _disposed = false;
   int _sourceGeneration = 0;
-  bool _isChangingSource = false;
+  bool _initializing = false;
+  final List<Map<String, Object?>> _commandHistory = <Map<String, Object?>>[];
 
   int? get playerId => _playerId;
+
+  int get sourceGeneration => _sourceGeneration;
+
+  List<Map<String, Object?>> get commandHistory =>
+      List<Map<String, Object?>>.unmodifiable(_commandHistory);
 
   M3u8RecoveryPolicy get recoveryPolicy => _recoveryPolicy;
 
@@ -103,13 +109,17 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     String? selectedAudioTrackId,
   }) async {
     _debugAssertNotDisposed();
-    if (_playerId != null || _isChangingSource) {
+    if (_playerId != null || _initializing) {
       throw StateError('M3u8PlayerController is already initialized.');
     }
     recoveryPolicy.debugAssertValid();
     _debugAssertValidPosition(initialPosition);
     _debugAssertValidPlaybackSpeed(playbackSpeed);
     _debugAssertValidVolume(volume);
+    final generation = ++_sourceGeneration;
+    final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+    final stopwatch = Stopwatch()..start();
+    _initializing = true;
     _recoveryPolicy = recoveryPolicy;
     _playbackSpeed = playbackSpeed;
     _volume = volume;
@@ -118,13 +128,39 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     _subtitles = List<M3u8SubtitleTrack>.unmodifiable(subtitles);
     _selectedSubtitleId = selectedSubtitleId;
     _selectedAudioTrackId = selectedAudioTrackId;
-    await _createSource(
-      source,
-      autoPlay: autoPlay,
-      initialPosition: initialPosition,
-      subtitles: subtitles,
-      selectedSubtitleId: selectedSubtitleId,
-    );
+    try {
+      final completed = await _createSource(
+        source,
+        generation: generation,
+        autoPlay: autoPlay,
+        initialPosition: initialPosition,
+        subtitles: subtitles,
+        selectedSubtitleId: selectedSubtitleId,
+      );
+      _recordCommand(
+        command: 'initialize',
+        source: source,
+        generation: generation,
+        startedAtMs: startedAtMs,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        status: completed ? 'completed' : 'superseded',
+      );
+    } catch (error) {
+      _recordCommand(
+        command: 'initialize',
+        source: source,
+        generation: generation,
+        startedAtMs: startedAtMs,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        status: 'failed',
+        errorCategory: _errorCategoryFromObject(error),
+      );
+      rethrow;
+    } finally {
+      if (generation == _sourceGeneration) {
+        _initializing = false;
+      }
+    }
   }
 
   Future<void> setSource(
@@ -147,46 +183,76 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     if (volume != null) {
       _debugAssertValidVolume(volume);
     }
-    if (_isChangingSource) {
-      throw StateError('M3u8PlayerController is already changing source.');
+    if (recoveryPolicy != null) {
+      recoveryPolicy.debugAssertValid();
     }
-    ++_sourceGeneration;
-    _isChangingSource = true;
+    final generation = ++_sourceGeneration;
+    final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+    final stopwatch = Stopwatch()..start();
+    _initializing = false;
+    final previousPlayerId = _playerId;
+    _playerId = null;
+    _pendingEvents.clear();
+    value = const M3u8PlayerValue();
+    _resetQoeBaseline();
+    if (recoveryPolicy != null) {
+      _recoveryPolicy = recoveryPolicy;
+    }
+    if (playbackSpeed != null) {
+      _playbackSpeed = playbackSpeed;
+    }
+    if (volume != null) {
+      _volume = volume;
+    }
+    if (isMuted != null) {
+      _isMuted = isMuted;
+    }
+    _source = source;
+    _subtitles = List<M3u8SubtitleTrack>.unmodifiable(subtitles);
+    _selectedSubtitleId = selectedSubtitleId;
+    _selectedAudioTrackId = selectedAudioTrackId;
+    if (previousPlayerId != null) {
+      await _platform.disposePlayer(previousPlayerId);
+      if (_disposed || generation != _sourceGeneration) {
+        _recordCommand(
+          command: 'setSource',
+          source: source,
+          generation: generation,
+          startedAtMs: startedAtMs,
+          elapsedMs: stopwatch.elapsedMilliseconds,
+          status: 'superseded',
+        );
+        return;
+      }
+    }
     try {
-      final previousPlayerId = _playerId;
-      _playerId = null;
-      _pendingEvents.clear();
-      value = const M3u8PlayerValue();
-      _resetQoeBaseline();
-      if (recoveryPolicy != null) {
-        recoveryPolicy.debugAssertValid();
-        _recoveryPolicy = recoveryPolicy;
-      }
-      if (playbackSpeed != null) {
-        _playbackSpeed = playbackSpeed;
-      }
-      if (volume != null) {
-        _volume = volume;
-      }
-      if (isMuted != null) {
-        _isMuted = isMuted;
-      }
-      if (previousPlayerId != null) {
-        await _platform.disposePlayer(previousPlayerId);
-      }
-      _source = source;
-      _subtitles = List<M3u8SubtitleTrack>.unmodifiable(subtitles);
-      _selectedSubtitleId = selectedSubtitleId;
-      _selectedAudioTrackId = selectedAudioTrackId;
-      await _createSource(
+      final completed = await _createSource(
         source,
+        generation: generation,
         autoPlay: autoPlay,
         initialPosition: initialPosition,
         subtitles: subtitles,
         selectedSubtitleId: selectedSubtitleId,
       );
-    } finally {
-      _isChangingSource = false;
+      _recordCommand(
+        command: 'setSource',
+        source: source,
+        generation: generation,
+        startedAtMs: startedAtMs,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        status: completed ? 'completed' : 'superseded',
+      );
+    } catch (error) {
+      _recordCommand(
+        command: 'setSource',
+        source: source,
+        generation: generation,
+        startedAtMs: startedAtMs,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        status: 'failed',
+        errorCategory: _errorCategoryFromObject(error),
+      );
+      rethrow;
     }
   }
 
@@ -312,38 +378,67 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     if (source == null) {
       throw StateError('M3u8PlayerController has no source to retry.');
     }
-    if (_isChangingSource) {
-      throw StateError('M3u8PlayerController is already changing source.');
-    }
     final retryPosition = initialPosition ?? value.position;
     final shouldResumePlayback = value.isPlaying || _wasPlayingBeforeLastError;
     _debugAssertValidPosition(retryPosition);
-    ++_sourceGeneration;
-    _isChangingSource = true;
-    try {
-      final previousPlayerId = _playerId;
-      _playerId = null;
-      _pendingEvents.clear();
-      value = value.copyWith(
-        isInitialized: false,
-        isPlaying: false,
-        isBuffering: true,
-        isCompleted: false,
-        error: null,
-      );
-      _resetQoeBaseline();
-      if (previousPlayerId != null) {
-        await _platform.disposePlayer(previousPlayerId);
+    final generation = ++_sourceGeneration;
+    final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+    final stopwatch = Stopwatch()..start();
+    _initializing = false;
+    final previousPlayerId = _playerId;
+    _playerId = null;
+    _pendingEvents.clear();
+    value = value.copyWith(
+      isInitialized: false,
+      hasFirstFrame: false,
+      isPlaying: false,
+      isBuffering: true,
+      isCompleted: false,
+      error: null,
+    );
+    _resetQoeBaseline();
+    if (previousPlayerId != null) {
+      await _platform.disposePlayer(previousPlayerId);
+      if (_disposed || generation != _sourceGeneration) {
+        _recordCommand(
+          command: 'retry',
+          source: source,
+          generation: generation,
+          startedAtMs: startedAtMs,
+          elapsedMs: stopwatch.elapsedMilliseconds,
+          status: 'superseded',
+        );
+        return;
       }
-      await _createSource(
+    }
+    try {
+      final completed = await _createSource(
         source,
+        generation: generation,
         autoPlay: autoPlay ?? shouldResumePlayback,
         initialPosition: retryPosition,
         subtitles: _subtitles,
         selectedSubtitleId: _selectedSubtitleId,
       );
-    } finally {
-      _isChangingSource = false;
+      _recordCommand(
+        command: 'retry',
+        source: source,
+        generation: generation,
+        startedAtMs: startedAtMs,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        status: completed ? 'completed' : 'superseded',
+      );
+    } catch (error) {
+      _recordCommand(
+        command: 'retry',
+        source: source,
+        generation: generation,
+        startedAtMs: startedAtMs,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        status: 'failed',
+        errorCategory: _errorCategoryFromObject(error),
+      );
+      rethrow;
     }
   }
 
@@ -366,15 +461,17 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     super.dispose();
   }
 
-  Future<void> _createSource(
+  Future<bool> _createSource(
     M3u8Source source, {
+    required int generation,
     required bool autoPlay,
     required Duration initialPosition,
     required List<M3u8SubtitleTrack> subtitles,
     required String? selectedSubtitleId,
   }) async {
-    if (_disposed) return;
-    final generation = ++_sourceGeneration;
+    if (_disposed || generation != _sourceGeneration) {
+      return false;
+    }
     _ensureEventSubscription();
     try {
       final playerId = await _platform.create(
@@ -387,24 +484,29 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
         subtitles: subtitles,
         selectedSubtitleId: selectedSubtitleId,
         selectedAudioTrackId: _selectedAudioTrackId,
+        sourceGeneration: generation,
       );
       if (_disposed || generation != _sourceGeneration) {
         await _platform.disposePlayer(playerId);
-        return;
+        return false;
       }
       _playerId = playerId;
-      _flushPendingEventsFor(playerId);
+      _flushPendingEventsFor(playerId, generation);
     } catch (_) {
       if (generation == _sourceGeneration && _playerId == null) {
         final subscription = _eventSubscription;
         _eventSubscription = null;
         await subscription?.cancel();
       }
+      if (_disposed || generation != _sourceGeneration) {
+        return false;
+      }
       rethrow;
     }
-    if (autoPlay) {
+    if (autoPlay && !_disposed && generation == _sourceGeneration) {
       await play();
     }
+    return !_disposed && generation == _sourceGeneration;
   }
 
   void _ensureEventSubscription() {
@@ -412,6 +514,11 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
       return;
     }
     _eventSubscription = _platform.events.listen((M3u8PlayerEvent event) {
+      if (event.sourceGeneration != null &&
+          event.sourceGeneration! > 0 &&
+          event.sourceGeneration != _sourceGeneration) {
+        return;
+      }
       final playerId = _playerId;
       if (playerId == null) {
         _pendingEvents.add(event);
@@ -421,10 +528,15 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     });
   }
 
-  void _flushPendingEventsFor(int playerId) {
+  void _flushPendingEventsFor(int playerId, int generation) {
     final pendingEvents = List<M3u8PlayerEvent>.of(_pendingEvents);
     _pendingEvents.clear();
     for (final event in pendingEvents) {
+      if (event.sourceGeneration != null &&
+          event.sourceGeneration! > 0 &&
+          event.sourceGeneration != generation) {
+        continue;
+      }
       if (event.playerId == playerId) {
         _handleEvent(event);
       }
@@ -452,6 +564,20 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
           isDiskCacheComplete: event.isDiskCacheComplete,
           size: event.size,
           error: null,
+        ),
+      ),
+      M3u8PlayerEventType.firstFrame => _copyWithEventMetrics(
+        event,
+        value.copyWith(
+          hasFirstFrame: event.hasFirstFrame ?? true,
+          position: event.position,
+          duration: event.duration,
+          bufferedPosition: event.bufferedPosition,
+          diskCacheStartPosition: diskCacheStartPosition,
+          diskCachePosition: diskCachePosition,
+          diskCachePercent: event.diskCachePercent,
+          isDiskCacheComplete: event.isDiskCacheComplete,
+          size: event.size,
         ),
       ),
       M3u8PlayerEventType.buffering => _copyWithEventMetrics(
@@ -596,7 +722,8 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
     M3u8PlayerEvent event,
     M3u8PlayerValue base,
   ) {
-    return base.copyWith(
+    var updated = base.copyWith(
+      hasFirstFrame: event.hasFirstFrame,
       startupTime: event.startupTime,
       rebufferCount: event.rebufferCount,
       rebufferDuration: event.rebufferDuration,
@@ -610,14 +737,63 @@ class M3u8PlayerController extends ValueNotifier<M3u8PlayerValue> {
       volume: event.volume,
       isMuted: event.isMuted,
       availableSubtitles: event.availableSubtitles,
-      selectedSubtitle: event.selectedSubtitle,
       subtitleText: event.subtitleText,
       availableAudioTracks: event.availableAudioTracks,
-      selectedAudioTrack: event.selectedAudioTrack,
       recoveryCount: event.recoveryCount,
       lastRecoveryReason: event.lastRecoveryReason,
       diagnostics: event.diagnostics,
     );
+    if (event.hasSelectedSubtitle) {
+      updated = updated.copyWith(selectedSubtitle: event.selectedSubtitle);
+    }
+    if (event.hasSelectedAudioTrack) {
+      updated = updated.copyWith(selectedAudioTrack: event.selectedAudioTrack);
+    }
+    return updated;
+  }
+
+  void _recordCommand({
+    required String command,
+    required M3u8Source source,
+    required int generation,
+    required int startedAtMs,
+    required int elapsedMs,
+    required String status,
+    String? errorCategory,
+  }) {
+    const maxHistoryLength = 20;
+    if (_commandHistory.length >= maxHistoryLength) {
+      _commandHistory.removeAt(0);
+    }
+    _commandHistory.add(<String, Object?>{
+      'command': command,
+      'sourceId':
+          source.cacheKey ?? source.videoUrl.hashCode.toRadixString(16),
+      'generation': generation,
+      'startedAtMs': startedAtMs,
+      'endedAtMs': DateTime.now().millisecondsSinceEpoch,
+      'elapsedMs': elapsedMs,
+      'playerState': value.isPlaying
+          ? 'playing'
+          : (value.isBuffering
+                ? 'buffering'
+                : (value.isInitialized ? 'ready' : 'idle')),
+      'hasFirstFrame': value.hasFirstFrame,
+      'bufferedPositionMs': value.bufferedPosition.inMilliseconds,
+      'status': status,
+      'errorCategory': ?errorCategory,
+    });
+  }
+
+  String _errorCategoryFromObject(Object error) {
+    if (error is PlayerM3u8PlatformException) {
+      final details = error.details;
+      if (details is Map && details['category'] is String) {
+        return details['category'] as String;
+      }
+      return error.code;
+    }
+    return M3u8ErrorCategory.unknown.platformValue;
   }
 
   Duration? _diskCachePositionFor(M3u8PlayerEvent event) {

@@ -6,6 +6,7 @@ import 'm3u8_player_value.dart';
 
 enum M3u8PlayerEventType {
   initialized,
+  firstFrame,
   buffering,
   progress,
   playing,
@@ -19,6 +20,8 @@ class M3u8PlayerEvent {
   const M3u8PlayerEvent({
     required this.playerId,
     required this.type,
+    this.sourceGeneration,
+    this.hasFirstFrame,
     this.position,
     this.duration,
     this.bufferedPosition,
@@ -40,15 +43,19 @@ class M3u8PlayerEvent {
     this.isMuted,
     this.availableSubtitles,
     this.selectedSubtitle,
+    bool? hasSelectedSubtitle,
     this.subtitleText,
     this.availableAudioTracks,
     this.selectedAudioTrack,
+    bool? hasSelectedAudioTrack,
     this.recoveryCount,
     this.lastRecoveryReason,
     this.diagnostics,
     this.size,
     this.error,
-  });
+  }) : hasSelectedSubtitle = hasSelectedSubtitle ?? selectedSubtitle != null,
+       hasSelectedAudioTrack =
+           hasSelectedAudioTrack ?? selectedAudioTrack != null;
 
   factory M3u8PlayerEvent.fromMap(Map<Object?, Object?> map) {
     final typeName = map['event'] as String? ?? 'progress';
@@ -56,6 +63,8 @@ class M3u8PlayerEvent {
     return M3u8PlayerEvent(
       playerId: _asInt(map['playerId']),
       type: _eventTypeFor(typeName),
+      sourceGeneration: _asNullableInt(map['sourceGeneration']),
+      hasFirstFrame: map['hasFirstFrame'] as bool?,
       position: _durationFromMs(map['position']),
       duration: _durationFromMs(map['duration']),
       bufferedPosition: _durationFromMs(map['bufferedPosition']),
@@ -77,25 +86,23 @@ class M3u8PlayerEvent {
       isMuted: map['isMuted'] as bool?,
       availableSubtitles: _subtitlesFromMap(map['availableSubtitles']),
       selectedSubtitle: _subtitleFromMap(map['selectedSubtitle']),
+      hasSelectedSubtitle: map.containsKey('selectedSubtitle'),
       subtitleText: map['subtitleText'] as String?,
       availableAudioTracks: _audioTracksFromMap(map['availableAudioTracks']),
       selectedAudioTrack: _audioTrackFromMap(map['selectedAudioTrack']),
+      hasSelectedAudioTrack: map.containsKey('selectedAudioTrack'),
       recoveryCount: _asNullableInt(map['recoveryCount']),
       lastRecoveryReason: map['lastRecoveryReason'] as String?,
       diagnostics: _objectMapFromMap(map['diagnostics']),
       size: _sizeFromMap(map),
-      error: errorMap is Map
-          ? M3u8PlayerError(
-              code: errorMap['code'] as String? ?? 'player_error',
-              message: errorMap['message'] as String? ?? 'Playback failed.',
-              details: errorMap['details'],
-            )
-          : null,
+      error: errorMap is Map ? _parseError(errorMap) : null,
     );
   }
 
   final int playerId;
   final M3u8PlayerEventType type;
+  final int? sourceGeneration;
+  final bool? hasFirstFrame;
   final Duration? position;
   final Duration? duration;
   final Duration? bufferedPosition;
@@ -117,9 +124,11 @@ class M3u8PlayerEvent {
   final bool? isMuted;
   final List<M3u8SubtitleTrack>? availableSubtitles;
   final M3u8SubtitleTrack? selectedSubtitle;
+  final bool hasSelectedSubtitle;
   final String? subtitleText;
   final List<M3u8AudioTrack>? availableAudioTracks;
   final M3u8AudioTrack? selectedAudioTrack;
+  final bool hasSelectedAudioTrack;
   final int? recoveryCount;
   final String? lastRecoveryReason;
   final Map<String, Object?>? diagnostics;
@@ -127,9 +136,83 @@ class M3u8PlayerEvent {
   final M3u8PlayerError? error;
 }
 
+M3u8PlayerError _parseError(Map<Object?, Object?> errorMap) {
+  final code = errorMap['code'] as String? ?? 'player_error';
+  final message = errorMap['message'] as String? ?? 'Playback failed.';
+  final details = errorMap['details'];
+  final detailsMap = details is Map ? details : null;
+  final rawCategory =
+      errorMap['category'] as String? ?? detailsMap?['category'] as String?;
+  final category = rawCategory != null
+      ? M3u8ErrorCategory.fromPlatformValue(rawCategory)
+      : _inferErrorCategory(code, message, detailsMap);
+  final recoveryAttempted =
+      errorMap['recoveryAttempted'] as bool? ??
+      detailsMap?['recoveryAttempted'] as bool? ??
+      false;
+  final recoverySucceeded =
+      errorMap['recoverySucceeded'] as bool? ??
+      detailsMap?['recoverySucceeded'] as bool? ??
+      false;
+  final decoderMode =
+      errorMap['decoderMode'] as String? ??
+      detailsMap?['decoderMode'] as String?;
+  return M3u8PlayerError(
+    code: code,
+    message: message,
+    details: details,
+    category: category,
+    recoveryAttempted: recoveryAttempted,
+    recoverySucceeded: recoverySucceeded,
+    decoderMode: decoderMode,
+  );
+}
+
+M3u8ErrorCategory _inferErrorCategory(
+  String code,
+  String message,
+  Map<Object?, Object?>? details,
+) {
+  final normalizedCode = code.toUpperCase();
+  final type = (details?['type'] as String?)?.toLowerCase();
+  final combined = '$normalizedCode $message ${details ?? ''}'.toLowerCase();
+  if (normalizedCode == 'UNKNOWN_PLAYER' || type == 'disposed') {
+    return M3u8ErrorCategory.disposed;
+  }
+  if (combined.contains('response code: 401') ||
+      combined.contains('response code: 403') ||
+      combined.contains('response code: 410')) {
+    return M3u8ErrorCategory.expired;
+  }
+  if (normalizedCode.contains('TIMEOUT') ||
+      combined.contains('sockettimeoutexception')) {
+    return M3u8ErrorCategory.timeout;
+  }
+  if (normalizedCode.contains('NETWORK_CONNECTION_FAILED') ||
+      combined.contains('unknownhostexception') ||
+      combined.contains('connectexception')) {
+    return M3u8ErrorCategory.network;
+  }
+  if (normalizedCode.contains('DECOD') ||
+      normalizedCode.contains('FORMAT_EXCEEDS_CAPABILITIES') ||
+      normalizedCode.contains('FORMAT_UNSUPPORTED')) {
+    return M3u8ErrorCategory.decoder;
+  }
+  if (type == 'renderer' || normalizedCode.contains('VIDEO_FRAME_PROCESSOR')) {
+    return M3u8ErrorCategory.renderer;
+  }
+  if (type == 'source' ||
+      normalizedCode.contains('IO_') ||
+      normalizedCode.contains('PARSING_')) {
+    return M3u8ErrorCategory.source;
+  }
+  return M3u8ErrorCategory.unknown;
+}
+
 M3u8PlayerEventType _eventTypeFor(String type) {
   return switch (type) {
     'initialized' => M3u8PlayerEventType.initialized,
+    'firstFrame' => M3u8PlayerEventType.firstFrame,
     'buffering' => M3u8PlayerEventType.buffering,
     'playing' => M3u8PlayerEventType.playing,
     'paused' => M3u8PlayerEventType.paused,

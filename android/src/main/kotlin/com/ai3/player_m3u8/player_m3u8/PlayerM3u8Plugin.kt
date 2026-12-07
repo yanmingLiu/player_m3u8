@@ -18,6 +18,7 @@ import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
 import io.flutter.view.TextureRegistry
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, EventChannel.StreamHandler {
@@ -31,19 +32,29 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
     private val cacheTasks = mutableMapOf<String, M3u8CacheTaskHandle>()
     private var eventSink: EventChannel.EventSink? = null
     private var cacheEventSink: EventChannel.EventSink? = null
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+    private var ioRunner: (() -> Unit) -> Unit = { task -> M3u8CacheManager.submitIo(task) }
+    private var mainRunner: (() -> Unit) -> Unit = { task -> mainHandler.post(task) }
     private val audioManager: AudioManager by lazy {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
     private var lastSystemVolume = -1f
     private var volumeObserver: ContentObserver? = null
 
-    internal constructor(context: Context) : this() {
+    internal constructor(
+        context: Context,
+        ioRunner: (() -> Unit) -> Unit = { it() },
+        mainRunner: (() -> Unit) -> Unit = { it() },
+    ) : this() {
         this.context = context
+        this.ioRunner = ioRunner
+        this.mainRunner = mainRunner
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
         textures = binding.textureRegistry
+        M3u8CacheManager.warmUpAsync(context)
         methodChannel = MethodChannel(binding.binaryMessenger, METHOD_CHANNEL_NAME)
         eventChannel = EventChannel(binding.binaryMessenger, EVENT_CHANNEL_NAME)
         cacheEventChannel = EventChannel(binding.binaryMessenger, CACHE_EVENT_CHANNEL_NAME)
@@ -157,7 +168,32 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
                     result.error("invalid_player_id", "playerId is required.", null)
                     return
                 }
-                players.remove(playerId)?.dispose()
+                val removed = players.remove(playerId)
+                if (removed == null) {
+                    result.success(null)
+                    return
+                }
+                val replied = AtomicBoolean(false)
+                val timeoutRunnable = Runnable {
+                    if (replied.compareAndSet(false, true)) {
+                        M3u8Log.warn(
+                            "disposeTimeout playerId=$playerId timeoutMs=$DISPOSE_REPLY_TIMEOUT_MS",
+                        )
+                        result.success(null)
+                    }
+                }
+                mainHandler.postDelayed(timeoutRunnable, DISPOSE_REPLY_TIMEOUT_MS)
+                removed.dispose {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    if (replied.compareAndSet(false, true)) {
+                        result.success(null)
+                    }
+                }
+            }
+            "setDebugWatchdogEnabled" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                val thresholdMs = call.argument<Number>("thresholdMs")?.toLong() ?: 500L
+                M3u8MainThreadWatchdog.setEnabled(enabled, thresholdMs)
                 result.success(null)
             }
             "configureCache" -> configureCache(call, result)
@@ -183,6 +219,7 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        M3u8MainThreadWatchdog.setEnabled(false)
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         cacheEventChannel.setStreamHandler(null)
@@ -264,6 +301,7 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
         val sourceType = M3u8SourceType.from(call.argument<String>("sourceType"))
         val sourceKind = call.argument<String>("sourceKind") ?: "network"
         val packageName = call.argument<String>("package")
+        val sourceGeneration = call.argument<Number>("sourceGeneration")?.toInt() ?: 0
         val resolvedVideoUrl = resolveSourceUrl(videoUrl, sourceKind, packageName)
         val surfaceProducer = textures.createSurfaceProducer()
         val player = M3u8AndroidPlayer(
@@ -284,6 +322,7 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
             recoveryPolicy = recoveryPolicy,
             surfaceProducer = surfaceProducer,
             eventSinkProvider = { eventSink },
+            sourceGeneration = sourceGeneration,
         )
         players[surfaceProducer.id()] = player
         result.success(surfaceProducer.id())
@@ -400,12 +439,22 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
                 return
             }
         }
-        try {
-            M3u8CacheManager.configure(maxSizeBytes, maxConcurrentPrecacheTasks)
-            scheduleCacheTasks()
-            result.success(null)
-        } catch (error: IllegalStateException) {
-            result.error("cache_in_use", error.message, null)
+        ioRunner {
+            try {
+                M3u8CacheManager.configure(maxSizeBytes, maxConcurrentPrecacheTasks)
+                mainRunner {
+                    scheduleCacheTasks()
+                    result.success(null)
+                }
+            } catch (error: IllegalStateException) {
+                mainRunner {
+                    result.error("cache_in_use", error.message, null)
+                }
+            } catch (error: Throwable) {
+                mainRunner {
+                    result.error("cache_error", error.message, null)
+                }
+            }
         }
     }
 
@@ -426,12 +475,25 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
             )
             return
         }
-        M3u8CacheManager.clear(context)
-        result.success(null)
+        ioRunner {
+            try {
+                M3u8CacheManager.clear(context)
+                mainRunner { result.success(null) }
+            } catch (error: Throwable) {
+                mainRunner { result.error("cache_error", error.message, null) }
+            }
+        }
     }
 
     private fun getCacheInfo(result: Result) {
-        result.success(M3u8CacheManager.info(context))
+        ioRunner {
+            try {
+                val info = M3u8CacheManager.info(context)
+                mainRunner { result.success(info) }
+            } catch (error: Throwable) {
+                mainRunner { result.error("cache_error", error.message, null) }
+            }
+        }
     }
 
     private fun sourceCacheInfo(call: MethodCall, result: Result) {
@@ -440,14 +502,21 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
             result.error("invalid_url", "videoUrl is required.", null)
             return
         }
-        result.success(
-            M3u8CacheManager.sourceInfo(
-                context,
-                videoUrl,
-                call.argument<Map<String, String>>("videoHeaders") ?: emptyMap(),
-                call.argument<String>("cacheKey"),
-            ),
-        )
+        val headers = call.argument<Map<String, String>>("videoHeaders") ?: emptyMap()
+        val cacheKey = call.argument<String>("cacheKey")
+        ioRunner {
+            try {
+                val info = M3u8CacheManager.sourceInfo(
+                    context,
+                    videoUrl,
+                    headers,
+                    cacheKey,
+                )
+                mainRunner { result.success(info) }
+            } catch (error: Throwable) {
+                mainRunner { result.error("cache_error", error.message, null) }
+            }
+        }
     }
 
     private fun clearSourceCache(call: MethodCall, result: Result) {
@@ -472,13 +541,21 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
             result.error("invalid_url", "videoUrl is required.", null)
             return
         }
-        M3u8CacheManager.clearSource(
-            context,
-            videoUrl,
-            call.argument<Map<String, String>>("videoHeaders") ?: emptyMap(),
-            call.argument<String>("cacheKey"),
-        )
-        result.success(null)
+        val headers = call.argument<Map<String, String>>("videoHeaders") ?: emptyMap()
+        val cacheKey = call.argument<String>("cacheKey")
+        ioRunner {
+            try {
+                M3u8CacheManager.clearSource(
+                    context,
+                    videoUrl,
+                    headers,
+                    cacheKey,
+                )
+                mainRunner { result.success(null) }
+            } catch (error: Throwable) {
+                mainRunner { result.error("cache_error", error.message, null) }
+            }
+        }
     }
 
     private fun cacheTasks(result: Result) {
@@ -640,6 +717,7 @@ class PlayerM3u8Plugin() : FlutterPlugin, ActivityAware, MethodCallHandler, Even
         const val METHOD_CHANNEL_NAME = "player_m3u8/methods"
         const val EVENT_CHANNEL_NAME = "player_m3u8/events"
         const val CACHE_EVENT_CHANNEL_NAME = "player_m3u8/cache_events"
+        const val DISPOSE_REPLY_TIMEOUT_MS = 2_500L
     }
 
     private inner class CacheEventStreamHandler : EventChannel.StreamHandler {

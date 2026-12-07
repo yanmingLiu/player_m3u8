@@ -10,6 +10,7 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private var players: [Int64: M3u8IosPlayer] = [:]
   private var cacheTasks: [String: CacheTaskBox] = [:]
   private var maxConcurrentPrecacheTasks = 2
+  private let cacheIoQueue = DispatchQueue(label: "player_m3u8.cache_io", qos: .utility)
   private let volumeView = MPVolumeView(frame: .zero)
   private var volumeSlider: UISlider?
   #if targetEnvironment(simulator)
@@ -231,6 +232,14 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       let id = playerId.int64Value
       players.removeValue(forKey: id)?.dispose()
       textureRegistry.unregisterTexture(id)
+      if players.isEmpty {
+        try? AVAudioSession.sharedInstance().setActive(
+          false,
+          options: .notifyOthersOnDeactivation
+        )
+      }
+      result(nil)
+    case "setDebugWatchdogEnabled":
       result(nil)
     case "configureCache":
       configureCache(call: call, result: result)
@@ -329,6 +338,7 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       return
     }
     let packageName = arguments["package"] as? String
+    let sourceGeneration = (arguments["sourceGeneration"] as? NSNumber)?.intValue ?? 0
     let resolvedVideoUrl = resolveSourceUrl(videoUrl, kind: sourceKind, packageName: packageName)
     let player = M3u8IosPlayer(
       videoUrl: resolvedVideoUrl,
@@ -346,7 +356,8 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       selectedAudioTrackId: arguments["selectedAudioTrackId"] as? String,
       recoveryPolicy: M3u8RecoveryPolicy.from(arguments["recoveryPolicy"] as? [String: Any]),
       textureRegistry: textureRegistry,
-      eventSinkProvider: { [weak self] in self?.eventSink }
+      eventSinkProvider: { [weak self] in self?.eventSink },
+      sourceGeneration: sourceGeneration
     )
     let textureId = textureRegistry.register(player)
     player.textureId = textureId
@@ -457,19 +468,26 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         return
       }
     }
-    do {
-      self.maxConcurrentPrecacheTasks = Int(maxConcurrentPrecacheTasks)
-      try M3u8IosCacheManager.shared.configure(maxSizeBytes: maxSizeBytes.int64Value)
-      scheduleCacheTasks()
-      result(nil)
-    } catch {
-      result(
-        FlutterError(
-          code: "cache_config_failed",
-          message: error.localizedDescription,
-          details: nil
-        )
-      )
+    let targetMaxSize = maxSizeBytes.int64Value
+    cacheIoQueue.async { [weak self] in
+      do {
+        try M3u8IosCacheManager.shared.configure(maxSizeBytes: targetMaxSize)
+        DispatchQueue.main.async {
+          self?.maxConcurrentPrecacheTasks = Int(maxConcurrentPrecacheTasks)
+          self?.scheduleCacheTasks()
+          result(nil)
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(
+            FlutterError(
+              code: "cache_config_failed",
+              message: error.localizedDescription,
+              details: nil
+            )
+          )
+        }
+      }
     }
   }
 
@@ -494,31 +512,44 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       )
       return
     }
-    do {
-      try M3u8IosCacheManager.shared.clear()
-      result(nil)
-    } catch {
-      result(
-        FlutterError(
-          code: "cache_clear_failed",
-          message: error.localizedDescription,
-          details: nil
-        )
-      )
+    cacheIoQueue.async {
+      do {
+        try M3u8IosCacheManager.shared.clear()
+        DispatchQueue.main.async {
+          result(nil)
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(
+            FlutterError(
+              code: "cache_clear_failed",
+              message: error.localizedDescription,
+              details: nil
+            )
+          )
+        }
+      }
     }
   }
 
   private func getCacheInfo(result: @escaping FlutterResult) {
-    do {
-      result(try M3u8IosCacheManager.shared.info())
-    } catch {
-      result(
-        FlutterError(
-          code: "cache_info_failed",
-          message: error.localizedDescription,
-          details: nil
-        )
-      )
+    cacheIoQueue.async {
+      do {
+        let info = try M3u8IosCacheManager.shared.info()
+        DispatchQueue.main.async {
+          result(info)
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(
+            FlutterError(
+              code: "cache_info_failed",
+              message: error.localizedDescription,
+              details: nil
+            )
+          )
+        }
+      }
     }
   }
 
@@ -531,16 +562,23 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       result(FlutterError(code: "invalid_url", message: "videoUrl is required.", details: nil))
       return
     }
-    do {
-      result(
-        try M3u8IosCacheManager.shared.sourceInfo(
+    let headers = arguments["videoHeaders"] as? [String: String] ?? [:]
+    let cacheKey = arguments["cacheKey"] as? String
+    cacheIoQueue.async {
+      do {
+        let info = try M3u8IosCacheManager.shared.sourceInfo(
           url: videoUrl,
-          headers: arguments["videoHeaders"] as? [String: String] ?? [:],
-          cacheKey: arguments["cacheKey"] as? String
+          headers: headers,
+          cacheKey: cacheKey
         )
-      )
-    } catch {
-      result(FlutterError(code: "cache_info_failed", message: error.localizedDescription, details: nil))
+        DispatchQueue.main.async {
+          result(info)
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "cache_info_failed", message: error.localizedDescription, details: nil))
+        }
+      }
     }
   }
 
@@ -573,15 +611,23 @@ public class PlayerM3u8Plugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       result(FlutterError(code: "invalid_url", message: "videoUrl is required.", details: nil))
       return
     }
-    do {
-      try M3u8IosCacheManager.shared.clearSource(
-        url: videoUrl,
-        headers: arguments["videoHeaders"] as? [String: String] ?? [:],
-        cacheKey: arguments["cacheKey"] as? String
-      )
-      result(nil)
-    } catch {
-      result(FlutterError(code: "cache_clear_failed", message: error.localizedDescription, details: nil))
+    let headers = arguments["videoHeaders"] as? [String: String] ?? [:]
+    let cacheKey = arguments["cacheKey"] as? String
+    cacheIoQueue.async {
+      do {
+        try M3u8IosCacheManager.shared.clearSource(
+          url: videoUrl,
+          headers: headers,
+          cacheKey: cacheKey
+        )
+        DispatchQueue.main.async {
+          result(nil)
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "cache_clear_failed", message: error.localizedDescription, details: nil))
+        }
+      }
     }
   }
 

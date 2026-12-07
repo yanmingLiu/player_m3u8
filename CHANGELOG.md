@@ -1,3 +1,21 @@
+## 0.1.9
+
+### 中文
+
+- 将 Android `SimpleCache` 初始化、目录统计与清理移入后台 I/O 线程，支持引擎附加时异步预热与无锁读取（未就绪时自动降级直连），并将 iOS 缓存文件统计与清理移出主线程。
+- 将 Android `ExoPlayer` 的创建、播放与释放迁至共享串行 `HandlerThread`，配置 `releaseTimeoutMs` / `detachSurfaceTimeoutMs` 与慢释放日志，并新增默认关闭的调试期主线程卡顿看门狗（`setDebugWatchdogEnabled`）。
+- 统一 Android/iOS 首帧信号 `hasFirstFrame`（`firstFrame` 事件），修正 `play()` 语义不再直接派发 `playing`，补齐双端音频焦点及耳机拔出/中断处理，并按 `sourceGeneration` 过滤过期事件。
+- 新增统一错误分类 `M3u8ErrorCategory`（`source`/`network`/`expired`/`decoder`/`renderer`/`disposed`/`timeout`/`unknown`），并在 Android 视频硬解失败后执行一次显式软解降级重建（自定义 `MediaCodecSelector`，同时覆盖 HLS 与 Progressive/MP4）。
+- 瘦身 250ms `progress` 事件载荷（保留已选字幕/音轨状态）；`M3u8PlayerController.setSource` 与 `retry` 并发时静默取代旧请求不再抛 `StateError`，新增 `commandHistory` 命令诊断轨迹。
+
+### English
+
+- Moved Android `SimpleCache` initialization, size calculation, and cleanup off the main thread with async warm-up and lock-free reads (falling back to direct playback when unready), and moved iOS cache info/cleanup onto a background queue.
+- Moved Android `ExoPlayer` creation, playback commands, and `release()` onto a shared serial `HandlerThread`, configured `releaseTimeoutMs`/`detachSurfaceTimeoutMs` with slow-release warnings, and added an opt-in debug main-thread watchdog (`setDebugWatchdogEnabled`).
+- Unified `hasFirstFrame` (`firstFrame` event) across Android and iOS, stopped emitting `playing` eagerly from `play()`, added audio focus / audio interruption handling, and added `sourceGeneration` event filtering.
+- Added unified `M3u8ErrorCategory` classification and one-time explicit software decoder fallback on Android video decoder failures via a custom `MediaCodecSelector` covering both HLS and Progressive/MP4.
+- Slimmed 250ms `progress` event payloads while preserving selected subtitle/audio track state, made concurrent `M3u8PlayerController.setSource` and `retry` calls supersede earlier requests silently without throwing `StateError`, and added `commandHistory` diagnostics.
+
 ## 0.1.8
 
 ### 中文

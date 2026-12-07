@@ -42,6 +42,10 @@ class FakePlayerM3u8Platform extends PlayerM3u8Platform
   double brightness = 0.5;
   double? selectedBrightness;
   M3u8RecoveryPolicy? recoveryPolicy;
+  int? sourceGeneration;
+  final List<int> disposedPlayerIds = <int>[];
+  bool? debugWatchdogEnabled;
+  Duration? debugWatchdogThreshold;
   int? configuredCacheBytes;
   int? configuredMaxConcurrentPrecacheTasks;
   M3u8CacheInfo cacheInfo = const M3u8CacheInfo(
@@ -71,6 +75,7 @@ class FakePlayerM3u8Platform extends PlayerM3u8Platform
     List<M3u8SubtitleTrack> subtitles = const <M3u8SubtitleTrack>[],
     String? selectedSubtitleId,
     String? selectedAudioTrackId,
+    int? sourceGeneration,
   }) async {
     createdSource = source;
     this.recoveryPolicy = recoveryPolicy;
@@ -81,6 +86,7 @@ class FakePlayerM3u8Platform extends PlayerM3u8Platform
     this.subtitles = subtitles;
     this.selectedSubtitleId = selectedSubtitleId;
     this.selectedAudioTrackId = selectedAudioTrackId;
+    this.sourceGeneration = sourceGeneration;
     final delayed = delayedCreate;
     delayedCreate = null;
     if (delayed != null) return delayed.future;
@@ -153,6 +159,16 @@ class FakePlayerM3u8Platform extends PlayerM3u8Platform
   @override
   Future<void> disposePlayer(int playerId) async {
     disposedPlayerId = playerId;
+    disposedPlayerIds.add(playerId);
+  }
+
+  @override
+  Future<void> setDebugWatchdogEnabled({
+    required bool enabled,
+    Duration threshold = const Duration(milliseconds: 500),
+  }) async {
+    debugWatchdogEnabled = enabled;
+    debugWatchdogThreshold = threshold;
   }
 
   @override
@@ -1248,6 +1264,182 @@ void main() {
       findsOneWidget,
     );
   });
+
+  test('handles firstFrame, slim progress preservation, and error categories', () async {
+    final platform = FakePlayerM3u8Platform();
+    final controller = M3u8PlayerController(platform: platform);
+
+    await controller.initialize(
+      source: const M3u8Source(videoUrl: 'https://example.com/index.m3u8'),
+    );
+    expect(controller.sourceGeneration, 1);
+    expect(platform.sourceGeneration, 1);
+    expect(controller.value.hasFirstFrame, false);
+
+    platform.eventController.add(
+      M3u8PlayerEvent.fromMap(const <Object?, Object?>{
+        'playerId': 7,
+        'sourceGeneration': 1,
+        'event': 'initialized',
+        'duration': 60000,
+        'availableQualities': [
+          {'id': '1080p', 'label': '1080p', 'width': 1920, 'height': 1080},
+        ],
+        'availableSubtitles': [
+          {'id': 'zh', 'label': '中文', 'language': 'zh'},
+        ],
+        'selectedSubtitle': {'id': 'zh', 'label': '中文', 'language': 'zh'},
+        'availableAudioTracks': [
+          {'id': 'main', 'label': 'Main', 'language': 'zh'},
+        ],
+        'selectedAudioTrack': {'id': 'main', 'label': 'Main', 'language': 'zh'},
+        'diagnostics': {'platform': 'android', 'decoderMode': 'hardware'},
+      }),
+    );
+    await pumpEventQueue();
+
+    expect(controller.value.isInitialized, true);
+    expect(controller.value.hasFirstFrame, false);
+    expect(controller.value.selectedSubtitle?.id, 'zh');
+    expect(controller.value.selectedAudioTrack?.id, 'main');
+
+    platform.eventController.add(
+      M3u8PlayerEvent.fromMap(const <Object?, Object?>{
+        'playerId': 7,
+        'sourceGeneration': 1,
+        'event': 'firstFrame',
+        'hasFirstFrame': true,
+        'startupTime': 420,
+      }),
+    );
+    await pumpEventQueue();
+    expect(controller.value.hasFirstFrame, true);
+    expect(controller.value.startupTime, const Duration(milliseconds: 420));
+
+    // Slim progress event omits heavy track/subtitle/diagnostics fields.
+    platform.eventController.add(
+      M3u8PlayerEvent.fromMap(const <Object?, Object?>{
+        'playerId': 7,
+        'sourceGeneration': 1,
+        'event': 'progress',
+        'position': 5000,
+        'bufferedPosition': 12000,
+      }),
+    );
+    await pumpEventQueue();
+    expect(controller.value.position, const Duration(seconds: 5));
+    expect(controller.value.selectedSubtitle?.id, 'zh');
+    expect(controller.value.selectedAudioTrack?.id, 'main');
+    expect(controller.value.availableQualities, hasLength(1));
+    expect(controller.value.diagnostics['decoderMode'], 'hardware');
+
+    // Explicit null clears selectedSubtitle.
+    platform.eventController.add(
+      M3u8PlayerEvent.fromMap(const <Object?, Object?>{
+        'playerId': 7,
+        'sourceGeneration': 1,
+        'event': 'progress',
+        'selectedSubtitle': null,
+      }),
+    );
+    await pumpEventQueue();
+    expect(controller.value.selectedSubtitle, isNull);
+
+    // Stale sourceGeneration events are ignored.
+    platform.eventController.add(
+      M3u8PlayerEvent.fromMap(const <Object?, Object?>{
+        'playerId': 7,
+        'sourceGeneration': 99,
+        'event': 'error',
+        'error': {
+          'code': 'ERROR_CODE_IO_BAD_HTTP_STATUS',
+          'message': 'Response code: 403',
+          'category': 'expired',
+        },
+      }),
+    );
+    await pumpEventQueue();
+    expect(controller.value.hasError, false);
+
+    // Current sourceGeneration error preserves category and recovery metadata.
+    platform.eventController.add(
+      M3u8PlayerEvent.fromMap(const <Object?, Object?>{
+        'playerId': 7,
+        'sourceGeneration': 1,
+        'event': 'error',
+        'error': {
+          'code': 'ERROR_CODE_DECODER_INIT_FAILED',
+          'message': 'Decoder init failed',
+          'category': 'decoder',
+          'recoveryAttempted': true,
+          'recoverySucceeded': false,
+          'decoderMode': 'software',
+        },
+      }),
+    );
+    await pumpEventQueue();
+    expect(controller.value.error?.category, M3u8ErrorCategory.decoder);
+    expect(controller.value.error?.recoveryAttempted, true);
+    expect(controller.value.error?.recoverySucceeded, false);
+    expect(controller.value.error?.decoderMode, 'software');
+    expect(controller.value.error?.isDecoderOrRenderer, true);
+    expect(controller.value.error?.shouldRefreshSource, false);
+
+    await controller.setSource(
+      const M3u8Source(videoUrl: 'https://example.com/next.m3u8'),
+    );
+    expect(controller.sourceGeneration, 2);
+    expect(controller.value.hasFirstFrame, false);
+    expect(controller.commandHistory, isNotEmpty);
+
+    controller.dispose();
+    await platform.eventController.close();
+  });
+
+  test('concurrent setSource and retry supersede older requests without StateError', () async {
+    final platform = FakePlayerM3u8Platform();
+    final controller = M3u8PlayerController(platform: platform);
+    await controller.initialize(
+      source: const M3u8Source(videoUrl: 'https://example.com/one.m3u8'),
+    );
+
+    final delayedFirstSwitch = platform.delayedCreate = Completer<int>();
+    final firstSwitch = controller.setSource(
+      const M3u8Source(videoUrl: 'https://example.com/two.m3u8'),
+      autoPlay: true,
+    );
+    await pumpEventQueue();
+    final secondSwitch = controller.setSource(
+      const M3u8Source(videoUrl: 'https://example.com/three.m3u8'),
+    );
+
+    await secondSwitch;
+    delayedFirstSwitch.complete(99);
+    await firstSwitch;
+
+    expect(platform.disposedPlayerIds, contains(7));
+    expect(platform.disposedPlayerIds, contains(99));
+    expect(controller.source?.videoUrl, 'https://example.com/three.m3u8');
+    expect(controller.playerId, 8);
+    expect(
+      controller.commandHistory.any((entry) => entry['status'] == 'superseded'),
+      true,
+    );
+
+    final delayedRetry = platform.delayedCreate = Completer<int>();
+    final firstRetry = controller.retry();
+    await pumpEventQueue();
+    final secondRetry = controller.retry();
+    await secondRetry;
+    delayedRetry.complete(100);
+    await firstRetry;
+
+    expect(platform.disposedPlayerIds, contains(100));
+    expect(controller.playerId, 9);
+
+    controller.dispose();
+    await platform.eventController.close();
+  });
 }
 
 class _EagerEventPlatform extends FakePlayerM3u8Platform {
@@ -1262,6 +1454,7 @@ class _EagerEventPlatform extends FakePlayerM3u8Platform {
     List<M3u8SubtitleTrack> subtitles = const <M3u8SubtitleTrack>[],
     String? selectedSubtitleId,
     String? selectedAudioTrackId,
+    int? sourceGeneration,
   }) async {
     final playerId = await super.create(
       source: source,
@@ -1273,6 +1466,7 @@ class _EagerEventPlatform extends FakePlayerM3u8Platform {
       subtitles: subtitles,
       selectedSubtitleId: selectedSubtitleId,
       selectedAudioTrackId: selectedAudioTrackId,
+      sourceGeneration: sourceGeneration,
     );
     eventController.add(
       M3u8PlayerEvent(

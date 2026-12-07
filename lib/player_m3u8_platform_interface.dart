@@ -43,6 +43,7 @@ abstract class PlayerM3u8Platform extends PlatformInterface {
     List<M3u8SubtitleTrack> subtitles = const <M3u8SubtitleTrack>[],
     String? selectedSubtitleId,
     String? selectedAudioTrackId,
+    int? sourceGeneration,
   }) {
     throw UnimplementedError('create() has not been implemented.');
   }
@@ -150,6 +151,15 @@ abstract class PlayerM3u8Platform extends PlatformInterface {
 
   Future<void> clearSourceCache(M3u8Source source) {
     throw UnimplementedError('clearSourceCache() has not been implemented.');
+  }
+
+  Future<void> setDebugWatchdogEnabled({
+    required bool enabled,
+    Duration threshold = const Duration(milliseconds: 500),
+  }) {
+    throw UnimplementedError(
+      'setDebugWatchdogEnabled() has not been implemented.',
+    );
   }
 }
 

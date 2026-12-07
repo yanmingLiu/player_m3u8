@@ -5,8 +5,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.Surface
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -16,16 +18,18 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
-import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import io.flutter.plugin.common.EventChannel
 import io.flutter.view.TextureRegistry
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class M3u8AndroidPlayer(
     private val context: Context,
@@ -45,15 +49,28 @@ class M3u8AndroidPlayer(
     recoveryPolicy: M3u8RecoveryPolicy,
     private val surfaceProducer: TextureRegistry.SurfaceProducer,
     private val eventSinkProvider: () -> EventChannel.EventSink?,
+    private val sourceGeneration: Int = 0,
 ) : TextureRegistry.SurfaceProducer.Callback, Player.Listener, AnalyticsListener {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val playbackHandler = M3u8PlaybackThread.handler
+    private val playbackLooper = M3u8PlaybackThread.looper
+    private val playerId = surfaceProducer.id()
+
     private var player: ExoPlayer? = null
     private var trackSelector: DefaultTrackSelector? = null
+
+    @Volatile
     private var disposed = false
+
+    @Volatile
+    private var currentSurface: Surface? = null
+
     private var savedState: SavedState? = null
     private var lastProgressSentAt = 0L
+    private var lastDiagnosticsSentAt = 0L
     private var initialized = false
-    private val createdAtMs = android.os.SystemClock.elapsedRealtime()
+    private var hasFirstFrame = false
+    private val createdAtMs = SystemClock.elapsedRealtime()
     private var startupTimeMs = 0L
     private var rebufferCount = 0
     private var rebufferDurationMs = 0L
@@ -78,8 +95,17 @@ class M3u8AndroidPlayer(
     private var lastRecoveryReason = ""
     private var lastRecoveredRebufferCount = 0
     private var lastRecoveryAtMs = 0L
+    private var decoderFallbackAttempted = false
+    private var internalErrorRecoveryAttempted = false
+    private var useSoftwareDecoder = false
+    private val failedHardwareCodecs = linkedSetOf<String>()
+    private var failedHardwareCodec: String? = null
+    private var activeVideoDecoderName: String? = null
+    private var usingDiskCache = false
+    private var lastCreateDurationMs = 0L
+    private var lastReleaseDurationMs = 0L
     private val sourceDebugId = M3u8Log.sourceDebugId(videoUrl)
-    private val playbackSessionId = "${sourceDebugId}-${createdAtMs}"
+    private val playbackSessionId = "$sourceDebugId-$createdAtMs"
     private val videoTrackCompatLimit = videoTrackCompatLimit()
     private val diskCachePrefetcher = if (isHlsSource) {
         M3u8DiskCachePrefetcher(
@@ -87,7 +113,7 @@ class M3u8AndroidPlayer(
             url = videoUrl,
             headers = videoHeaders,
             cacheKey = cacheKey,
-            playerIdProvider = { surfaceProducer.id() },
+            playerIdProvider = { playerId },
             eventSinkProvider = eventSinkProvider,
             qualityProvider = { selectedQuality },
             audioUrl = audioUrl,
@@ -103,47 +129,57 @@ class M3u8AndroidPlayer(
                 return
             }
             sendProgress()
-            mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS)
+            playbackHandler.postDelayed(this, PROGRESS_INTERVAL_MS)
         }
     }
 
     init {
-        runOnMain {
-            logInfo(
-                "init playerId=${surfaceProducer.id()} source=$sourceDebugId " +
-                    "sourceType=$resolvedSourceType videoHeaderCount=${videoHeaders.size} " +
-                    "audioUrl=${audioUrl != null} decoderFallback=true " +
-                    "trackCompat=${videoTrackCompatLimit?.name ?: "none"} " +
-                    "device=${Build.MANUFACTURER}/${Build.MODEL} sdk=${Build.VERSION.SDK_INT}",
-            )
-            surfaceProducer.setCallback(this)
-            createPlayer()
+        logInfo(
+            "init playerId=$playerId gen=$sourceGeneration source=$sourceDebugId " +
+                "sourceType=$resolvedSourceType videoHeaderCount=${videoHeaders.size} " +
+                "audioUrl=${audioUrl != null} decoderFallback=true " +
+                "trackCompat=${videoTrackCompatLimit?.name ?: "none"} " +
+                "device=${Build.MANUFACTURER}/${Build.MODEL} sdk=${Build.VERSION.SDK_INT}",
+        )
+        surfaceProducer.setCallback(this)
+        currentSurface = surfaceProducer.getSurface()
+        runOnPlayback {
+            if (disposed) {
+                return@runOnPlayback
+            }
+            createPlayer(currentSurface)
             diskCachePrefetcher?.restartFrom(initialPositionMs)
-            mainHandler.post(progressRunnable)
+            playbackHandler.post(progressRunnable)
         }
     }
 
     fun play() {
-        runOnMain {
-            logInfo("play playerId=${surfaceProducer.id()} source=$sourceDebugId")
-            player?.playbackParameters = PlaybackParameters(playbackSpeed)
-            player?.playWhenReady = true
-            sendPlaybackEvent("playing")
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
+            logInfo("play playerId=$playerId gen=$sourceGeneration source=$sourceDebugId")
+            val currentPlayer = player ?: return@runOnPlayback
+            currentPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+            currentPlayer.playWhenReady = true
+            if (currentPlayer.playbackState == Player.STATE_BUFFERING) {
+                sendPlaybackEvent("buffering")
+            }
         }
     }
 
     fun pause() {
-        runOnMain {
-            logInfo("pause playerId=${surfaceProducer.id()} source=$sourceDebugId")
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
+            logInfo("pause playerId=$playerId gen=$sourceGeneration source=$sourceDebugId")
             player?.playWhenReady = false
             sendPlaybackEvent("paused")
         }
     }
 
     fun seekTo(positionMs: Long) {
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             logInfo(
-                "seek playerId=${surfaceProducer.id()} source=$sourceDebugId " +
+                "seek playerId=$playerId gen=$sourceGeneration source=$sourceDebugId " +
                     "positionMs=${positionMs.coerceAtLeast(0L)}",
             )
             player?.seekTo(positionMs)
@@ -156,7 +192,8 @@ class M3u8AndroidPlayer(
         if (!isHlsSource) {
             return false
         }
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             val isAuto = quality["isAuto"] as? Boolean ?: false
             selectedQuality = if (isAuto) {
                 autoQuality()
@@ -170,20 +207,22 @@ class M3u8AndroidPlayer(
             qualitySwitchCount += 1
             applySelectedQuality()
             diskCachePrefetcher?.restartFrom(player?.currentPosition?.coerceAtLeast(0L) ?: 0L)
-            sendProgress(force = true)
+            sendProgress(force = true, includeFullTracks = true)
         }
         return true
     }
 
     fun setRecoveryPolicy(policy: M3u8RecoveryPolicy) {
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             recoveryPolicy = policy.normalized()
             sendProgress(force = true)
         }
     }
 
     fun setPlaybackSpeed(speed: Float) {
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             playbackSpeed = speed.coerceIn(0.25f, 2.0f)
             player?.playbackParameters = PlaybackParameters(playbackSpeed)
             sendProgress(force = true)
@@ -195,14 +234,16 @@ class M3u8AndroidPlayer(
     }
 
     fun setSystemVolumeState(volume: Float) {
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             this.volume = volume.coerceIn(0f, 1f)
             sendProgress(force = true)
         }
     }
 
     fun setMuted(isMuted: Boolean) {
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             this.isMuted = isMuted
             applyVolume()
             sendProgress(force = true)
@@ -210,25 +251,29 @@ class M3u8AndroidPlayer(
     }
 
     fun setSubtitle(subtitleId: String?) {
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             selectedSubtitleId = subtitleId
             selectedSubtitle = availableSubtitles.firstOrNull { it["id"] == subtitleId }
             applySelectedSubtitle()
             currentSubtitleText = ""
             if (subtitleId == null) {
-                sendEvent(playbackPayload("progress") + mapOf("subtitleText" to ""))
+                sendEvent(
+                    fullPlaybackPayload("progress") + mapOf("subtitleText" to ""),
+                )
             } else {
-                sendProgress(force = true)
+                sendProgress(force = true, includeFullTracks = true)
             }
         }
     }
 
     fun setAudioTrack(audioTrackId: String?) {
-        runOnMain {
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             selectedAudioTrackId = audioTrackId
             selectedAudioTrack = availableAudioTracks.firstOrNull { it["id"] == audioTrackId }
             applySelectedAudioTrack()
-            sendProgress(force = true)
+            sendProgress(force = true, includeFullTracks = true)
         }
     }
 
@@ -240,62 +285,95 @@ class M3u8AndroidPlayer(
         return if (isMuted) 0f else 1f
     }
 
-    fun dispose() {
+    fun dispose(onReleased: (() -> Unit)? = null) {
+        if (disposed) {
+            onReleased?.let { runOnMain(it) }
+            return
+        }
+        disposed = true
+        logInfo("dispose playerId=$playerId gen=$sourceGeneration source=$sourceDebugId")
+        diskCachePrefetcher?.cancel()
         runOnMain {
-            if (disposed) {
-                return@runOnMain
-            }
-            logInfo("dispose playerId=${surfaceProducer.id()} source=$sourceDebugId")
-            disposed = true
-            mainHandler.removeCallbacks(progressRunnable)
-            diskCachePrefetcher?.cancel()
-            player?.removeListener(this)
-            player?.removeAnalyticsListener(this)
-            player?.release()
+            runCatching { surfaceProducer.setCallback(null) }
+        }
+        runOnPlayback {
+            playbackHandler.removeCallbacks(progressRunnable)
+            val currentPlayer = player
             player = null
-            surfaceProducer.setCallback(null)
-            surfaceProducer.release()
+            trackSelector = null
+            currentSurface = null
+            if (currentPlayer != null) {
+                releaseExoPlayer(currentPlayer, reason = "dispose")
+            }
+            mainHandler.post {
+                runCatching { surfaceProducer.release() }
+                onReleased?.invoke()
+            }
         }
     }
 
     override fun onSurfaceAvailable() {
-        runOnMain {
+        val surface = runCatching { surfaceProducer.getSurface() }.getOrNull()
+        currentSurface = surface
+        runOnPlayback {
+            if (disposed) return@runOnPlayback
             logInfo(
-                "surfaceAvailable playerId=${surfaceProducer.id()} source=$sourceDebugId " +
-                    "recreate=${!disposed && player == null}",
+                "surfaceAvailable playerId=$playerId source=$sourceDebugId " +
+                    "recreate=${player == null}",
             )
-            if (!disposed && player == null) {
-                createPlayer(savedState)
+            if (player == null) {
+                createPlayer(surface, savedState)
                 savedState = null
             } else {
-                player?.setVideoSurface(surfaceProducer.getSurface())
+                player?.setVideoSurface(surface)
             }
         }
     }
 
     override fun onSurfaceCleanup() {
-        runOnMain {
-            val currentPlayer = player ?: return@runOnMain
-            logInfo(
-                "surfaceCleanup playerId=${surfaceProducer.id()} source=$sourceDebugId " +
-                    "positionMs=${currentPlayer.currentPosition.coerceAtLeast(0L)} " +
-                    "playWhenReady=${currentPlayer.playWhenReady}",
-            )
-            savedState = SavedState(
-                positionMs = currentPlayer.currentPosition.coerceAtLeast(0L),
-                playWhenReady = currentPlayer.playWhenReady,
-            )
-            currentPlayer.removeListener(this)
-            currentPlayer.removeAnalyticsListener(this)
-            currentPlayer.release()
-            player = null
-            initialized = false
+        currentSurface = null
+        if (disposed) {
+            return
+        }
+        val latch = CountDownLatch(1)
+        runOnPlayback {
+            try {
+                val currentPlayer = player ?: return@runOnPlayback
+                logInfo(
+                    "surfaceCleanup playerId=$playerId source=$sourceDebugId " +
+                        "positionMs=${currentPlayer.currentPosition.coerceAtLeast(0L)} " +
+                        "playWhenReady=${currentPlayer.playWhenReady}",
+                )
+                savedState = SavedState(
+                    positionMs = currentPlayer.currentPosition.coerceAtLeast(0L),
+                    playWhenReady = currentPlayer.playWhenReady,
+                )
+                player = null
+                trackSelector = null
+                initialized = false
+                hasFirstFrame = false
+                activeVideoDecoderName = null
+                releaseExoPlayer(currentPlayer, reason = "surfaceCleanup")
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (Looper.myLooper() != playbackLooper) {
+            val completed = runCatching {
+                latch.await(SURFACE_CLEANUP_WAIT_MS, TimeUnit.MILLISECONDS)
+            }.getOrDefault(false)
+            if (!completed) {
+                M3u8Log.warn(
+                    "surfaceCleanupWaitTimeout playerId=$playerId source=$sourceDebugId " +
+                        "timeoutMs=$SURFACE_CLEANUP_WAIT_MS",
+                )
+            }
         }
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         logInfo(
-            "state playerId=${surfaceProducer.id()} source=$sourceDebugId " +
+            "state playerId=$playerId source=$sourceDebugId " +
                 "state=${playbackState.name()} positionMs=${player?.currentPosition?.coerceAtLeast(0L) ?: 0L} " +
                 "durationMs=${player?.duration?.takeIf { it >= 0L } ?: 0L} " +
                 "bufferedMs=${player?.bufferedPosition?.coerceAtLeast(0L) ?: 0L} " +
@@ -306,7 +384,7 @@ class M3u8AndroidPlayer(
                 if (initialized && wasPlayingBeforeBuffering) {
                     rebufferCount += 1
                     if (rebufferStartedAtMs == 0L) {
-                        rebufferStartedAtMs = android.os.SystemClock.elapsedRealtime()
+                        rebufferStartedAtMs = SystemClock.elapsedRealtime()
                     }
                     if (
                         recoveryPolicy.isEnabled &&
@@ -340,11 +418,20 @@ class M3u8AndroidPlayer(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        val currentState = player?.playbackState
         logInfo(
-            "isPlaying playerId=${surfaceProducer.id()} source=$sourceDebugId " +
-                "value=$isPlaying positionMs=${player?.currentPosition?.coerceAtLeast(0L) ?: 0L}",
+            "isPlaying playerId=$playerId source=$sourceDebugId " +
+                "value=$isPlaying state=${currentState?.name()} " +
+                "positionMs=${player?.currentPosition?.coerceAtLeast(0L) ?: 0L}",
         )
-        sendPlaybackEvent(if (isPlaying) "playing" else "paused")
+        if (isPlaying) {
+            sendPlaybackEvent("playing")
+        } else if (
+            currentState != Player.STATE_ENDED &&
+            (currentState != Player.STATE_BUFFERING || player?.playWhenReady == false)
+        ) {
+            sendPlaybackEvent("paused")
+        }
     }
 
     override fun onTracksChanged(tracks: Tracks) {
@@ -354,8 +441,10 @@ class M3u8AndroidPlayer(
                 .filter { it.height > 0 || it.width > 0 || it.bitrate > 0 }
                 .map { qualityPayload(it.width, it.height, it.bitrate) }
                 .distinctBy { it["id"] }
-                .sortedWith(compareByDescending<Map<String, Any?>> { it["height"] as? Int ?: 0 }
-                    .thenByDescending { it["bitrate"] as? Int ?: 0 })
+                .sortedWith(
+                    compareByDescending<Map<String, Any?>> { it["height"] as? Int ?: 0 }
+                        .thenByDescending { it["bitrate"] as? Int ?: 0 },
+                )
         }
         videoBitrate = tracks.groups
             .flatMap { group ->
@@ -377,7 +466,7 @@ class M3u8AndroidPlayer(
         selectedAudioTrack = availableAudioTracks.firstOrNull { it["id"] == selectedAudioTrackId }
         applySelectedSubtitle()
         applySelectedAudioTrack()
-        sendProgress(force = true)
+        sendProgress(force = true, includeFullTracks = true)
     }
 
     override fun onCues(cueGroup: CueGroup) {
@@ -386,12 +475,12 @@ class M3u8AndroidPlayer(
             .filter { it.isNotEmpty() }
             .joinToString(separator = "\n")
         currentSubtitleText = text
-        sendEvent(playbackPayload("progress") + mapOf("subtitleText" to text))
+        sendEvent(slimPlaybackPayload("progress") + mapOf("subtitleText" to text))
     }
 
     override fun onVideoSizeChanged(videoSize: VideoSize) {
         logInfo(
-            "videoSize playerId=${surfaceProducer.id()} source=$sourceDebugId " +
+            "videoSize playerId=$playerId source=$sourceDebugId " +
                 "width=${videoSize.width} height=${videoSize.height} " +
                 "rotation=${videoSize.unappliedRotationDegrees}",
         )
@@ -400,17 +489,62 @@ class M3u8AndroidPlayer(
         }
     }
 
+    override fun onVideoDecoderInitialized(
+        eventTime: AnalyticsListener.EventTime,
+        decoderName: String,
+        initializedTimestampMs: Long,
+        initializationDurationMs: Long,
+    ) {
+        activeVideoDecoderName = decoderName
+        logInfo(
+            "videoDecoder playerId=$playerId source=$sourceDebugId " +
+                "decoder=$decoderName mode=${decoderModeLabel()} initMs=$initializationDurationMs",
+        )
+    }
+
     override fun onPlayerError(error: PlaybackException) {
-        val details = playbackErrorDetails(error)
+        val classification = M3u8ErrorClassifier.classify(error)
+        val details = playbackErrorDetails(error, classification)
         logPlayerError(error, details)
         finishRebufferTiming()
-        if (attemptRecovery("error:${error.errorCodeName}")) {
-            return
+
+        val isDecoderOrRenderer =
+            classification.category == M3u8ErrorClassifier.DECODER ||
+                classification.category == M3u8ErrorClassifier.RENDERER
+
+        if (isDecoderOrRenderer) {
+            if (
+                !decoderFallbackAttempted &&
+                (classification.isVideoDecoderFailure ||
+                    classification.category == M3u8ErrorClassifier.DECODER)
+            ) {
+                if (recoverWithSoftwareDecoder(error, classification)) {
+                    return
+                }
+            }
+            if (!internalErrorRecoveryAttempted) {
+                internalErrorRecoveryAttempted = true
+                if (attemptRecovery("error:${error.errorCodeName}")) {
+                    return
+                }
+            }
         }
+
+        val recoveryAttempted =
+            isDecoderOrRenderer && (decoderFallbackAttempted || internalErrorRecoveryAttempted)
+        val finalDetails = details + mapOf(
+            "recoveryAttempted" to recoveryAttempted,
+            "recoverySucceeded" to false,
+        )
         sendEvent(
-            mapOf(
-                "event" to "error",
-                "error" to playbackErrorPayload(error, details),
+            fullPlaybackPayload("error") + mapOf(
+                "error" to playbackErrorPayload(
+                    error = error,
+                    classification = classification,
+                    details = finalDetails,
+                    recoveryAttempted = recoveryAttempted,
+                    recoverySucceeded = false,
+                ),
             ),
         )
     }
@@ -421,9 +555,16 @@ class M3u8AndroidPlayer(
         renderTimeMs: Long,
     ) {
         if (startupTimeMs == 0L) {
-            startupTimeMs = (android.os.SystemClock.elapsedRealtime() - createdAtMs)
-                .coerceAtLeast(0L)
-            sendProgress(force = true)
+            startupTimeMs = (SystemClock.elapsedRealtime() - createdAtMs).coerceAtLeast(0L)
+        }
+        if (!hasFirstFrame) {
+            hasFirstFrame = true
+            logInfo(
+                "firstFrame playerId=$playerId gen=$sourceGeneration source=$sourceDebugId " +
+                    "startupMs=$startupTimeMs decoder=${activeVideoDecoderName ?: "unknown"} " +
+                    "mode=${decoderModeLabel()}",
+            )
+            sendEvent(fullPlaybackPayload("firstFrame"))
         }
     }
 
@@ -448,7 +589,44 @@ class M3u8AndroidPlayer(
             .coerceAtLeast(0)
     }
 
-    private fun createPlayer(state: SavedState? = null) {
+    private fun recoverWithSoftwareDecoder(
+        error: PlaybackException,
+        classification: M3u8ErrorClassifier.ErrorClassification,
+    ): Boolean {
+        val currentPlayer = player ?: return false
+        decoderFallbackAttempted = true
+        useSoftwareDecoder = true
+        val failedCodec = classification.failedCodecName ?: activeVideoDecoderName
+        if (!failedCodec.isNullOrBlank()) {
+            failedHardwareCodec = failedCodec
+            failedHardwareCodecs.add(failedCodec)
+        }
+        val positionMs = currentPlayer.currentPosition.coerceAtLeast(0L)
+        val shouldPlay = currentPlayer.playWhenReady
+        recoveryCount += 1
+        lastRecoveryReason = "decoder_fallback:${failedCodec ?: error.errorCodeName}"
+        lastRecoveryAtMs = SystemClock.elapsedRealtime()
+        initialized = false
+        hasFirstFrame = false
+        activeVideoDecoderName = null
+        player = null
+        trackSelector = null
+
+        M3u8Log.warn(
+            "decoderFallback playerId=$playerId gen=$sourceGeneration source=$sourceDebugId " +
+                "failedCodec=${failedCodec ?: "unknown"} positionMs=$positionMs shouldPlay=$shouldPlay",
+        )
+        releaseExoPlayer(currentPlayer, reason = "decoderFallback")
+        if (disposed) {
+            return false
+        }
+        createPlayer(currentSurface, SavedState(positionMs = positionMs, playWhenReady = shouldPlay))
+        sendEvent(fullPlaybackPayload("buffering"))
+        return true
+    }
+
+    private fun createPlayer(surface: Surface?, state: SavedState? = null) {
+        val createStartNs = System.nanoTime()
         val mediaItemBuilder = MediaItem.Builder().setUri(videoUrl)
         if (isHlsSource) {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -460,9 +638,14 @@ class M3u8AndroidPlayer(
             mediaItemBuilder.setSubtitleConfigurations(subtitleConfigurations)
         }
         val mediaItem = mediaItemBuilder.build()
-        val videoMediaSourceFactory = DefaultMediaSourceFactory(
-            M3u8CacheManager.mediaDataSourceFactory(context, videoHeaders, cacheKey),
+        val mediaResolution = M3u8CacheManager.resolveMediaDataSourceFactory(
+            context = context,
+            headers = videoHeaders,
+            cacheKey = cacheKey,
+            preferNonBlocking = true,
         )
+        usingDiskCache = mediaResolution.usingDiskCache
+        val videoMediaSourceFactory = DefaultMediaSourceFactory(mediaResolution.factory)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 MIN_BUFFER_MS,
@@ -473,22 +656,35 @@ class M3u8AndroidPlayer(
             .build()
         val renderersFactory = DefaultRenderersFactory(context)
             .setEnableDecoderFallback(true)
+        if (useSoftwareDecoder) {
+            renderersFactory.setMediaCodecSelector(M3u8SoftwareCodecSelector(failedHardwareCodecs))
+        }
         val trackSelector = DefaultTrackSelector(context)
         this.trackSelector = trackSelector
         applySelectedQuality(trackSelector)
         applySelectedSubtitle(trackSelector)
         logInfo(
-            "createPlayer playerId=${surfaceProducer.id()} source=$sourceDebugId " +
+            "createPlayer playerId=$playerId gen=$sourceGeneration source=$sourceDebugId " +
                 "sourceType=$resolvedSourceType initialPositionMs=$initialPositionMs restore=${state != null} " +
                 "restorePositionMs=${state?.positionMs ?: 0L} " +
                 "restorePlayWhenReady=${state?.playWhenReady} decoderFallback=true " +
+                "decoderMode=${decoderModeLabel()} cacheMode=${if (usingDiskCache) "disk" else "direct"} " +
                 "trackCompat=${videoTrackCompatLimit?.description() ?: "none"} " +
                 "bufferMs=$MIN_BUFFER_MS-$MAX_BUFFER_MS",
         )
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
         val newPlayer = ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(videoMediaSourceFactory)
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
+            .setLooper(playbackLooper)
+            .setReleaseTimeoutMs(RELEASE_TIMEOUT_MS)
+            .setDetachSurfaceTimeoutMs(DETACH_SURFACE_TIMEOUT_MS)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
         newPlayer.addListener(this)
         newPlayer.addAnalyticsListener(this)
@@ -496,7 +692,12 @@ class M3u8AndroidPlayer(
         newPlayer.volume = effectiveVolume()
         if (audioUrl != null) {
             val audioMediaSourceFactory = DefaultMediaSourceFactory(
-                M3u8CacheManager.mediaDataSourceFactory(context, effectiveAudioHeaders, cacheKey),
+                M3u8CacheManager.mediaDataSourceFactory(
+                    context = context,
+                    headers = effectiveAudioHeaders,
+                    cacheKey = cacheKey,
+                    preferNonBlocking = true,
+                ),
             )
             val audioMediaSource = audioMediaSourceFactory.createMediaSource(
                 MediaItem.Builder()
@@ -518,16 +719,42 @@ class M3u8AndroidPlayer(
                 newPlayer.setMediaItem(mediaItem)
             }
         }
-        newPlayer.setVideoSurface(surfaceProducer.getSurface())
+        surface?.let { newPlayer.setVideoSurface(it) }
         if (state != null) {
             newPlayer.seekTo(state.positionMs)
             newPlayer.playWhenReady = state.playWhenReady
         }
         newPlayer.prepare()
         player = newPlayer
-        logInfo("prepare playerId=${surfaceProducer.id()} source=$sourceDebugId")
+        lastCreateDurationMs = (System.nanoTime() - createStartNs) / 1_000_000L
+        logInfo(
+            "prepare playerId=$playerId source=$sourceDebugId createMs=$lastCreateDurationMs",
+        )
     }
 
+    private fun releaseExoPlayer(target: ExoPlayer, reason: String) {
+        val releaseStartNs = System.nanoTime()
+        runCatching {
+            target.removeListener(this)
+            target.removeAnalyticsListener(this)
+            target.clearVideoSurface()
+            target.release()
+        }.onFailure { error ->
+            M3u8Log.error(
+                "releaseError playerId=$playerId source=$sourceDebugId reason=$reason",
+                error,
+            )
+        }
+        val elapsedMs = (System.nanoTime() - releaseStartNs) / 1_000_000L
+        lastReleaseDurationMs = elapsedMs
+        if (elapsedMs >= SLOW_RELEASE_WARN_MS) {
+            M3u8Log.warn(
+                "slowRelease playerId=$playerId source=$sourceDebugId reason=$reason elapsedMs=$elapsedMs",
+            )
+        } else {
+            logInfo("release playerId=$playerId source=$sourceDebugId reason=$reason elapsedMs=$elapsedMs")
+        }
+    }
 
     private fun applySelectedQuality(selector: DefaultTrackSelector? = trackSelector) {
         val currentSelector = selector ?: return
@@ -757,7 +984,7 @@ class M3u8AndroidPlayer(
         if (!recoveryPolicy.isEnabled) {
             return false
         }
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastRecoveryAtMs < recoveryPolicy.minimumRecoveryIntervalMs) {
             return false
         }
@@ -772,7 +999,7 @@ class M3u8AndroidPlayer(
         selectedQuality = lowerQuality
         qualitySwitchCount += 1
         logInfo(
-            "recover playerId=${surfaceProducer.id()} source=$sourceDebugId " +
+            "recover playerId=$playerId source=$sourceDebugId " +
                 "reason=$reason quality=${lowerQuality["id"]} positionMs=$positionMs",
         )
         applySelectedQuality()
@@ -782,7 +1009,7 @@ class M3u8AndroidPlayer(
             currentPlayer.prepare()
         }
         currentPlayer.playWhenReady = shouldPlay
-        sendProgress(force = true)
+        sendProgress(force = true, includeFullTracks = true)
         return true
     }
 
@@ -862,13 +1089,13 @@ class M3u8AndroidPlayer(
         var height = videoSize.height
         if (
             videoSize.unappliedRotationDegrees == 90 ||
-                videoSize.unappliedRotationDegrees == 270
+            videoSize.unappliedRotationDegrees == 270
         ) {
             width = videoSize.height
             height = videoSize.width
         }
         sendEvent(
-            playbackPayload("initialized") + mapOf(
+            fullPlaybackPayload("initialized") + mapOf(
                 "width" to width,
                 "height" to height,
             ),
@@ -876,26 +1103,42 @@ class M3u8AndroidPlayer(
     }
 
     private fun sendPlaybackEvent(event: String) {
-        sendEvent(playbackPayload(event))
+        sendEvent(slimPlaybackPayload(event))
     }
 
-    private fun sendProgress(force: Boolean = false) {
-        val now = android.os.SystemClock.elapsedRealtime()
+    private fun sendProgress(
+        force: Boolean = false,
+        includeFullTracks: Boolean = false,
+    ) {
+        val now = SystemClock.elapsedRealtime()
         if (!force && now - lastProgressSentAt < PROGRESS_INTERVAL_MS - 20L) {
             return
         }
         lastProgressSentAt = now
-        sendEvent(playbackPayload("progress"))
+        if (includeFullTracks) {
+            lastDiagnosticsSentAt = now
+            sendEvent(fullPlaybackPayload("progress"))
+            return
+        }
+        val includeDiagnostics = now - lastDiagnosticsSentAt >= DIAGNOSTICS_INTERVAL_MS
+        if (includeDiagnostics) {
+            lastDiagnosticsSentAt = now
+        }
+        sendEvent(slimPlaybackPayload("progress", includeDiagnostics = includeDiagnostics))
     }
 
-    private fun playbackPayload(event: String): Map<String, Any?> {
+    private fun slimPlaybackPayload(
+        event: String,
+        includeDiagnostics: Boolean = false,
+    ): Map<String, Any?> {
         val currentPlayer = player
         val duration = currentPlayer?.duration?.takeIf { it >= 0L } ?: 0L
-        return mapOf(
+        val payload = linkedMapOf<String, Any?>(
             "event" to event,
             "position" to (currentPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L),
             "duration" to duration,
             "bufferedPosition" to (currentPlayer?.bufferedPosition?.coerceAtLeast(0L) ?: 0L),
+            "hasFirstFrame" to hasFirstFrame,
             "startupTime" to startupTimeMs,
             "rebufferCount" to rebufferCount,
             "rebufferDuration" to currentRebufferDurationMs(),
@@ -903,29 +1146,44 @@ class M3u8AndroidPlayer(
             "videoBitrate" to videoBitrate,
             "observedBitrate" to observedBitrate,
             "qualitySwitchCount" to qualitySwitchCount,
-            "availableQualities" to availableQualities,
-            "selectedQuality" to selectedQuality,
             "playbackSpeed" to playbackSpeed.toDouble(),
             "volume" to volume.toDouble(),
             "isMuted" to isMuted,
+            "recoveryCount" to recoveryCount,
+            "lastRecoveryReason" to lastRecoveryReason,
+        )
+        if (includeDiagnostics) {
+            payload["diagnostics"] = playbackDiagnostics()
+        }
+        return payload
+    }
+
+    private fun fullPlaybackPayload(event: String): Map<String, Any?> {
+        return slimPlaybackPayload(event, includeDiagnostics = true) + mapOf(
+            "availableQualities" to availableQualities,
+            "selectedQuality" to selectedQuality,
             "availableSubtitles" to availableSubtitles,
             "selectedSubtitle" to selectedSubtitle,
             "subtitleText" to currentSubtitleText,
             "availableAudioTracks" to availableAudioTracks,
             "selectedAudioTrack" to selectedAudioTrack,
-            "recoveryCount" to recoveryCount,
-            "lastRecoveryReason" to lastRecoveryReason,
-            "diagnostics" to playbackDiagnostics(),
         )
     }
 
     private fun playbackErrorPayload(
         error: PlaybackException,
+        classification: M3u8ErrorClassifier.ErrorClassification,
         details: Map<String, Any?>,
+        recoveryAttempted: Boolean,
+        recoverySucceeded: Boolean,
     ): Map<String, Any?> {
         return mapOf(
             "code" to error.errorCodeName,
             "message" to (error.message ?: "Playback failed."),
+            "category" to classification.category,
+            "recoveryAttempted" to recoveryAttempted,
+            "recoverySucceeded" to recoverySucceeded,
+            "decoderMode" to decoderModeLabel(),
             "details" to details,
         )
     }
@@ -935,7 +1193,7 @@ class M3u8AndroidPlayer(
         if (startedAtMs == 0L) {
             return
         }
-        rebufferDurationMs += (android.os.SystemClock.elapsedRealtime() - startedAtMs)
+        rebufferDurationMs += (SystemClock.elapsedRealtime() - startedAtMs)
             .coerceAtLeast(0L)
         rebufferStartedAtMs = 0L
     }
@@ -946,15 +1204,23 @@ class M3u8AndroidPlayer(
             return rebufferDurationMs
         }
         return rebufferDurationMs +
-            (android.os.SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(0L)
+            (SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(0L)
     }
 
-    private fun playbackErrorDetails(error: PlaybackException): Map<String, Any?> {
+    private fun playbackErrorDetails(
+        error: PlaybackException,
+        classification: M3u8ErrorClassifier.ErrorClassification,
+    ): Map<String, Any?> {
         val details = linkedMapOf<String, Any?>(
             "platform" to "android",
+            "category" to classification.category,
             "type" to playbackErrorType(error),
             "errorCode" to error.errorCode,
             "errorCodeName" to error.errorCodeName,
+            "decoderMode" to decoderModeLabel(),
+            "failedHardwareCodec" to (classification.failedCodecName ?: failedHardwareCodec),
+            "videoDecoder" to activeVideoDecoderName,
+            "httpStatusCode" to classification.httpStatusCode,
             "device" to mapOf(
                 "manufacturer" to Build.MANUFACTURER,
                 "brand" to Build.BRAND,
@@ -989,10 +1255,11 @@ class M3u8AndroidPlayer(
 
     private fun logPlayerError(error: PlaybackException, details: Map<String, Any?>) {
         M3u8Log.error(
-            "error playerId=${surfaceProducer.id()} source=$sourceDebugId " +
-                "type=${details["type"]} code=${details["errorCodeName"]} " +
+            "error playerId=$playerId gen=$sourceGeneration source=$sourceDebugId " +
+                "category=${details["category"]} type=${details["type"]} code=${details["errorCodeName"]} " +
                 "message=${error.message} cause=${details["cause"]} " +
                 "causeMessage=${details["causeMessage"]} " +
+                "decoderMode=${details["decoderMode"]} failedCodec=${details["failedHardwareCodec"]} " +
                 "rendererName=${details["rendererName"]} " +
                 "rendererIndex=${details["rendererIndex"]} " +
                 "rendererFormat=${details["rendererFormat"]} " +
@@ -1006,15 +1273,25 @@ class M3u8AndroidPlayer(
         M3u8Log.info(message)
     }
 
+    private fun decoderModeLabel(): String = if (useSoftwareDecoder) "software" else "hardware"
+
     private fun playbackDiagnostics(): Map<String, Any?> {
         val currentPlayer = player
         return mapOf(
             "platform" to "android",
             "sessionId" to playbackSessionId,
             "sourceId" to sourceDebugId,
+            "sourceGeneration" to sourceGeneration,
             "sourceType" to resolvedSourceType.platformValue(),
             "hasCacheKey" to !cacheKey.isNullOrBlank(),
             "hasAudioUrl" to (audioUrl != null),
+            "hasFirstFrame" to hasFirstFrame,
+            "cacheMode" to if (usingDiskCache) "disk" else "direct",
+            "decoderMode" to decoderModeLabel(),
+            "videoDecoder" to activeVideoDecoderName,
+            "failedHardwareCodec" to failedHardwareCodec,
+            "createDurationMs" to lastCreateDurationMs,
+            "releaseDurationMs" to lastReleaseDurationMs,
             "positionMs" to (currentPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L),
             "durationMs" to (currentPlayer?.duration?.takeIf { it >= 0L } ?: 0L),
             "bufferedPositionMs" to (currentPlayer?.bufferedPosition?.coerceAtLeast(0L) ?: 0L),
@@ -1025,12 +1302,21 @@ class M3u8AndroidPlayer(
 
     private fun sendEvent(payload: Map<String, Any?>) {
         val event = HashMap<String, Any?>()
-        event["playerId"] = surfaceProducer.id()
+        event["playerId"] = playerId
+        event["sourceGeneration"] = sourceGeneration
         event.putAll(payload)
         mainHandler.post {
             if (!disposed) {
                 eventSinkProvider()?.success(event)
             }
+        }
+    }
+
+    private fun runOnPlayback(block: () -> Unit) {
+        if (Looper.myLooper() == playbackLooper) {
+            block()
+        } else {
+            playbackHandler.post(block)
         }
     }
 
@@ -1071,7 +1357,7 @@ class M3u8AndroidPlayer(
     private fun isHuaweiP30Android9(): Boolean {
         if (
             !Build.MANUFACTURER.equals("HUAWEI", ignoreCase = true) ||
-                Build.VERSION.SDK_INT != Build.VERSION_CODES.P
+            Build.VERSION.SDK_INT != Build.VERSION_CODES.P
         ) {
             return false
         }
@@ -1095,9 +1381,14 @@ class M3u8AndroidPlayer(
 
     private companion object {
         const val PROGRESS_INTERVAL_MS = 250L
+        const val DIAGNOSTICS_INTERVAL_MS = 5_000L
         const val MIN_BUFFER_MS = 15_000
         const val MAX_BUFFER_MS = 50_000
         const val BUFFER_FOR_PLAYBACK_MS = 1_500
         const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_000
+        const val RELEASE_TIMEOUT_MS = 2_000L
+        const val DETACH_SURFACE_TIMEOUT_MS = 1_000L
+        const val SURFACE_CLEANUP_WAIT_MS = 250L
+        const val SLOW_RELEASE_WARN_MS = 300L
     }
 }

@@ -18,8 +18,23 @@ This document lists stable error codes returned by `PlayerM3u8PlatformException`
 | `unsupported_source_type` | Android/iOS | Operation is not supported for the current source, for example quality selection on MP4/MOV. | Hide that control for unsupported sources. |
 | `player_error` | Dart fallback | Native error payload was missing. | Log `diagnostics` and let the user retry. |
 | `playback_error` | iOS fallback | AVFoundation failed without a specific domain. | Log `details.diagnostics`, then retry or switch source. |
-| Media3 `ERROR_CODE_*` | Android | ExoPlayer playback failure. | Use `error.details.type`, `cause`, and `diagnostics` for source/renderer/network attribution. |
-| AVFoundation domain codes | iOS | AVPlayer/AVPlayerItem failure. | Use `error.details.domain`, `code`, `userInfo`, and `diagnostics` for attribution. |
+| Media3 `ERROR_CODE_*` | Android | ExoPlayer playback failure. | Use `error.category`, `error.details.type`, `cause`, and `diagnostics` for source/renderer/network attribution. |
+| AVFoundation domain codes | iOS | AVPlayer/AVPlayerItem failure. | Use `error.category`, `error.details.domain`, `code`, `userInfo`, and `diagnostics` for attribution. |
+
+## Unified Error Categories (`M3u8ErrorCategory`)
+
+All playback errors expose `M3u8PlayerError.category` (plus `recoveryAttempted`, `recoverySucceeded`, and `decoderMode` when available) to separate plugin-level recovery from host URL refresh or retry:
+
+| Category | Meaning | Plugin Recovery | Suggested Host Handling |
+| --- | --- | --- | --- |
+| `decoder` | Hardware/software codec init or decode failure (for example MTK `c2.mtk.avc.decoder` failure). | Android attempts up to one software-decoder rebuild; iOS attempts up to one internal recovery. | Only surface playback error or try alternative source if `recoveryAttempted` still failed. |
+| `renderer` | Renderer/audio track/surface output failure. | Up to one bounded internal recovery. | Recreate player or show playback error. |
+| `expired` | HTTP 401/403/410 or authorization expiration. | None (not retried internally). | Refresh signed playback URL and call `setSource`. |
+| `network` | DNS, socket connect, SSL, or offline failure. | None (not retried internally). | Prompt network retry or refresh URL when back online. |
+| `timeout` | Connection or read timeout. | None (not retried internally). | Retry playback or refresh URL. |
+| `source` | 404/5xx HTTP status, malformed manifest/container, missing file. | None (not retried internally). | Refresh URL or switch source. |
+| `disposed` | Command targeted an already disposed player. | None. | Stop operating on the old controller/player. |
+| `unknown` | Unclassified error. | None. | Log `details.diagnostics` and allow user retry. |
 
 ## Cache Configuration And Tasks
 

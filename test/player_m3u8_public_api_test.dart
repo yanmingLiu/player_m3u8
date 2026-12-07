@@ -334,6 +334,27 @@ void main() {
       const M3u8PlayerError(code: 'x', message: 'y').toString(),
       'M3u8PlayerError(x, y)',
     );
+    expect(const M3u8PlayerValue().hasFirstFrame, false);
+    expect(
+      const M3u8PlayerValue().copyWith(hasFirstFrame: true).hasFirstFrame,
+      true,
+    );
+    expect(
+      M3u8ErrorCategory.fromPlatformValue('expired'),
+      M3u8ErrorCategory.expired,
+    );
+    expect(
+      M3u8ErrorCategory.fromPlatformValue('unknown_value'),
+      M3u8ErrorCategory.unknown,
+    );
+    expect(
+      const M3u8PlayerError(
+        code: 'c',
+        message: 'm',
+        category: M3u8ErrorCategory.expired,
+      ).shouldRefreshSource,
+      true,
+    );
   });
 
   test('platform interface default methods throw and exceptions map', () {
@@ -372,7 +393,14 @@ void main() {
     expect(() => platform.resumePrecache('task'), throwsUnimplementedError);
     expect(() => platform.cacheTasks(), throwsUnimplementedError);
     expect(() => platform.sourceCacheInfo(source), throwsUnimplementedError);
-    expect(() => platform.clearSourceCache(source), throwsUnimplementedError);
+    expect(
+      () => platform.clearSourceCache(source),
+      throwsUnimplementedError,
+    );
+    expect(
+      () => platform.setDebugWatchdogEnabled(enabled: true),
+      throwsUnimplementedError,
+    );
 
     final exception = PlayerM3u8PlatformException.fromPlatformException(
       PlatformException(code: 'code', details: const {'a': 1}),

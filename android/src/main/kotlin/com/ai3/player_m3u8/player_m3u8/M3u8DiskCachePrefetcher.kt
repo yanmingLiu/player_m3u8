@@ -312,8 +312,12 @@ internal class M3u8DiskCachePrefetcher(
     }
 
     private fun loadHlsPlaylist(uri: Uri, headers: Map<String, String> = this.headers): HlsPlaylist {
-            val dataSource = M3u8CacheManager.mediaDataSourceFactory(appContext, headers, cacheKey)
-                .createDataSource()
+        val dataSource = M3u8CacheManager.mediaDataSourceFactory(
+            context = appContext,
+            headers = headers,
+            cacheKey = cacheKey,
+            preferNonBlocking = false,
+        ).createDataSource()
         return ParsingLoadable.load(
             dataSource,
             HlsPlaylistParser(),

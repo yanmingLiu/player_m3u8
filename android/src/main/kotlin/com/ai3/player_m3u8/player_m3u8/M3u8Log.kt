@@ -8,11 +8,21 @@ internal object M3u8Log {
     const val PREFIX = "[player_m3u8]"
 
     fun info(message: String) {
-        Log.i(TAG, "$PREFIX $message")
+        runCatching { Log.i(TAG, "$PREFIX $message") }
+    }
+
+    fun warn(message: String, throwable: Throwable? = null) {
+        runCatching {
+            if (throwable != null) {
+                Log.w(TAG, "$PREFIX $message", throwable)
+            } else {
+                Log.w(TAG, "$PREFIX $message")
+            }
+        }
     }
 
     fun error(message: String, throwable: Throwable? = null) {
-        Log.e(TAG, "$PREFIX $message", throwable)
+        runCatching { Log.e(TAG, "$PREFIX $message", throwable) }
     }
 
     fun sourceDebugId(url: String): String {

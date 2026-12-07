@@ -128,11 +128,23 @@ void main() {
         videoUrl: 'https://example.com/video.mp4',
         sourceType: M3u8SourceType.progressive,
       ),
+      sourceGeneration: 3,
     );
 
     expect(playerId, 3);
     expect(log.single.method, 'create');
     expect(log.single.arguments, containsPair('sourceType', 'progressive'));
+    expect(log.single.arguments, containsPair('sourceGeneration', 3));
+  });
+
+  test('setDebugWatchdogEnabled sends flag and thresholdMs', () async {
+    await platform.setDebugWatchdogEnabled(
+      enabled: true,
+      threshold: const Duration(milliseconds: 600),
+    );
+
+    expect(log.single.method, 'setDebugWatchdogEnabled');
+    expect(log.single.arguments, {'enabled': true, 'thresholdMs': 600});
   });
 
   test('create rejects negative initial position', () {

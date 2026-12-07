@@ -249,6 +249,69 @@ internal class PlayerM3u8PluginTest {
         M3u8CacheManager.configure(512L * 1024L * 1024L)
     }
 
+    @Test
+    fun onMethodCall_setDebugWatchdogEnabled_togglesAndSucceeds() {
+        val plugin = PlayerM3u8Plugin()
+        val enableResult: MethodChannel.Result = Mockito.mock(MethodChannel.Result::class.java)
+        val disableResult: MethodChannel.Result = Mockito.mock(MethodChannel.Result::class.java)
+
+        plugin.onMethodCall(
+            MethodCall("setDebugWatchdogEnabled", mapOf("enabled" to true, "thresholdMs" to 400)),
+            enableResult,
+        )
+        assertEquals(true, M3u8MainThreadWatchdog.isEnabled())
+
+        plugin.onMethodCall(
+            MethodCall("setDebugWatchdogEnabled", mapOf("enabled" to false)),
+            disableResult,
+        )
+        assertEquals(false, M3u8MainThreadWatchdog.isEnabled())
+        Mockito.verify(enableResult).success(null)
+        Mockito.verify(disableResult).success(null)
+    }
+
+    @Test
+    fun onMethodCall_getCacheInfo_dispatchesIoThroughInjectedRunner() {
+        val cacheDir = temporaryDirectory()
+        val context: Context = Mockito.mock(Context::class.java)
+        Mockito.`when`(context.cacheDir).thenReturn(cacheDir)
+        var ioInvoked = 0
+        var mainInvoked = 0
+        val pendingIo = mutableListOf<() -> Unit>()
+        val plugin = PlayerM3u8Plugin(
+            context = context,
+            ioRunner = { task ->
+                ioInvoked += 1
+                pendingIo.add(task)
+            },
+            mainRunner = { task ->
+                mainInvoked += 1
+                task()
+            },
+        )
+        val result: MethodChannel.Result = Mockito.mock(MethodChannel.Result::class.java)
+
+        plugin.onMethodCall(MethodCall("getCacheInfo", null), result)
+
+        assertEquals(1, ioInvoked)
+        assertEquals(0, mainInvoked)
+        Mockito.verifyNoInteractions(result)
+
+        pendingIo.single().invoke()
+        assertEquals(1, mainInvoked)
+        Mockito.verify(result).success(Mockito.anyMap<String, Long>())
+    }
+
+    @Test
+    fun onMethodCall_disposeUnknownPlayer_returnsSuccess() {
+        val plugin = PlayerM3u8Plugin()
+        val result: MethodChannel.Result = Mockito.mock(MethodChannel.Result::class.java)
+
+        plugin.onMethodCall(MethodCall("dispose", mapOf("playerId" to 999L)), result)
+
+        Mockito.verify(result).success(null)
+    }
+
     private fun temporaryDirectory(): File {
         return Files.createTempDirectory("player_m3u8_test").toFile().also {
             temporaryDirectories.add(it)

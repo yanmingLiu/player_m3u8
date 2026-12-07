@@ -89,6 +89,7 @@ class MethodChannelPlayerM3u8 extends PlayerM3u8Platform {
     List<M3u8SubtitleTrack> subtitles = const <M3u8SubtitleTrack>[],
     String? selectedSubtitleId,
     String? selectedAudioTrackId,
+    int? sourceGeneration,
   }) async {
     recoveryPolicy.debugAssertValid();
     _debugAssertValidPosition(initialPosition);
@@ -111,6 +112,9 @@ class MethodChannelPlayerM3u8 extends PlayerM3u8Platform {
         'selectedSubtitleId': selectedSubtitleId,
         'selectedAudioTrackId': selectedAudioTrackId,
       };
+      if (sourceGeneration != null) {
+        arguments['sourceGeneration'] = sourceGeneration;
+      }
       if (source.sourceKind != M3u8SourceKind.network) {
         arguments['sourceKind'] = source.sourceKind.name;
         arguments['package'] = source.package;
@@ -447,6 +451,21 @@ class MethodChannelPlayerM3u8 extends PlayerM3u8Platform {
       );
     } on PlatformException catch (error) {
       throw _mapPlatformException('clearSourceCache', error);
+    }
+  }
+
+  @override
+  Future<void> setDebugWatchdogEnabled({
+    required bool enabled,
+    Duration threshold = const Duration(milliseconds: 500),
+  }) async {
+    try {
+      await methodChannel.invokeMethod<void>('setDebugWatchdogEnabled', {
+        'enabled': enabled,
+        'thresholdMs': threshold.inMilliseconds.clamp(100, 10000),
+      });
+    } on PlatformException catch (error) {
+      throw _mapPlatformException('setDebugWatchdogEnabled', error);
     }
   }
 

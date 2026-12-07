@@ -131,7 +131,9 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
   private var latestFrameLuma = -1
   private var disposed = false
   private var initialized = false
+  private var hasFirstFrame = false
   private let createdAt = Date()
+  private var lastDiagnosticsSentAt = Date.distantPast
   private var startupTimeMs: Int64 = 0
   private var rebufferCount = 0
   private var rebufferDurationMs: Int64 = 0
@@ -155,10 +157,12 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
   private var isMuted: Bool
   private var recoveryPolicy: M3u8RecoveryPolicy
   private let playbackSessionId: String
+  private let sourceGeneration: Int
   private var recoveryCount = 0
   private var lastRecoveryReason = ""
   private var lastRecoveredRebufferCount = 0
   private var lastRecoveryAt = Date.distantPast
+  private var internalErrorRecoveryAttempted = false
 
   var supportsQualitySelection: Bool { sourceType == .hls }
 
@@ -178,10 +182,12 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     selectedAudioTrackId: String?,
     recoveryPolicy: M3u8RecoveryPolicy,
     textureRegistry: FlutterTextureRegistry,
-    eventSinkProvider: @escaping () -> FlutterEventSink?
+    eventSinkProvider: @escaping () -> FlutterEventSink?,
+    sourceGeneration: Int = 0
   ) {
     self.textureRegistry = textureRegistry
     self.eventSinkProvider = eventSinkProvider
+    self.sourceGeneration = sourceGeneration
     self.videoUrl = videoUrl
     self.audioUrl = audioUrl
     self.videoHeaders = videoHeaders
@@ -266,9 +272,9 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
 
   func play() {
     guard !disposed else { return }
+    configureAudioSession()
     requestVideoOutputNotification()
     player.playImmediately(atRate: Float(playbackSpeed))
-    sendPlaybackEvent("playing")
   }
 
   func pause() {
@@ -311,7 +317,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
         self?.player.rate = Float(self?.playbackSpeed ?? 1.0)
       }
       self?.requestVideoOutputNotification()
-      self?.sendProgress()
+      self?.sendProgress(forceFullTracks: true)
     }
   }
 
@@ -353,7 +359,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     selectedSubtitle = availableSubtitles.first { $0["id"] as? String == subtitleId }
     subtitleText = ""
     applySelectedSubtitle()
-    var payload = playbackPayload(event: "progress")
+    var payload = fullPlaybackPayload(event: "progress")
     payload["subtitleText"] = ""
     sendEvent(payload)
   }
@@ -363,7 +369,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     selectedAudioTrackId = audioTrackId
     selectedAudioTrack = availableAudioTracks.first { $0["id"] as? String == audioTrackId }
     applySelectedAudioTrack()
-    sendEvent(playbackPayload(event: "progress"))
+    sendEvent(fullPlaybackPayload(event: "progress"))
   }
 
   func dispose() {
@@ -398,7 +404,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
       .map { $0.string.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
       .joined(separator: "\n")
-    var payload = playbackPayload(event: "progress")
+    var payload = slimPlaybackPayload(event: "progress")
     payload["subtitleText"] = subtitleText
     sendEvent(payload)
   }
@@ -415,7 +421,13 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
       latestFrameLuma = Self.sampleCenterLuma(pixelBuffer)
       if startupTimeMs == 0 {
         startupTimeMs = max(Int64(Date().timeIntervalSince(createdAt) * 1000), 0)
-        sendProgress()
+      }
+      if !hasFirstFrame {
+        hasFirstFrame = true
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.disposed else { return }
+          self.sendEvent(self.fullPlaybackPayload(event: "firstFrame"))
+        }
       }
       if !initialized {
         sendInitializedIfReady()
@@ -466,13 +478,64 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
 
   @objc private func didFailToEnd(notification: Notification) {
     let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
-    if !attemptRecovery(reason: "error:\(error?.domain ?? "playback")") {
-      sendError(error)
+    handleItemFailure(error)
+  }
+
+  private func configureAudioSession() {
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+    try? session.setActive(true)
+  }
+
+  @objc private func handleAudioSessionInterruption(notification: Notification) {
+    guard
+      let userInfo = notification.userInfo,
+      let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+      let type = AVAudioSession.InterruptionType(rawValue: typeValue)
+    else {
+      return
+    }
+    if type == .began {
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.disposed else { return }
+        self.player.pause()
+        self.sendPlaybackEvent("paused")
+      }
+    }
+  }
+
+  @objc private func handleAudioSessionRouteChange(notification: Notification) {
+    guard
+      let userInfo = notification.userInfo,
+      let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue)
+    else {
+      return
+    }
+    if reason == .oldDeviceUnavailable {
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.disposed else { return }
+        self.player.pause()
+        self.sendPlaybackEvent("paused")
+      }
     }
   }
 
   private func configureObservers() {
     configureItemObservers()
+
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleAudioSessionInterruption(notification:)),
+      name: AVAudioSession.interruptionNotification,
+      object: nil
+    )
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleAudioSessionRouteChange(notification:)),
+      name: AVAudioSession.routeChangeNotification,
+      object: nil
+    )
 
     timeControlStatusObservation = player.observe(\.timeControlStatus, options: [.new]) {
       [weak self] player, _ in
@@ -506,7 +569,14 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     }
 
     rateObservation = player.observe(\.rate, options: [.new]) { [weak self] player, _ in
-      self?.sendPlaybackEvent(player.rate == 0 ? "paused" : "playing")
+      guard let self else { return }
+      if player.rate > 0 {
+        if player.timeControlStatus == .playing && self.playerItem.status == .readyToPlay {
+          self.sendPlaybackEvent("playing")
+        }
+      } else if player.timeControlStatus != .waitingToPlayAtSpecifiedRate {
+        self.sendPlaybackEvent("paused")
+      }
     }
   }
 
@@ -519,9 +589,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
       case .failed:
         let error = item.error as NSError?
         self.finishRebufferTiming()
-        if !self.attemptRecovery(reason: "error:\(error?.domain ?? "playback")") {
-          self.sendError(error)
-        }
+        self.handleItemFailure(error)
       case .unknown:
         break
       @unknown default:
@@ -540,7 +608,11 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     ) { [weak self] item, _ in
       guard let self else { return }
       if item.isPlaybackLikelyToKeepUp {
-        self.sendPlaybackEvent(self.player.rate == 0 ? "paused" : "playing")
+        if self.player.timeControlStatus == .playing && item.status == .readyToPlay {
+          self.sendPlaybackEvent("playing")
+        } else if self.player.rate == 0 && self.player.timeControlStatus == .paused {
+          self.sendPlaybackEvent("paused")
+        }
       } else {
         self.sendPlaybackEvent("buffering")
       }
@@ -606,6 +678,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     playerItem.add(legibleOutput)
     player.replaceCurrentItem(with: playerItem)
     initialized = false
+    hasFirstFrame = false
     latestPixelBuffer = nil
     lastPixelBufferAt = Date.distantPast
     didLogMissingVideoFrame = false
@@ -650,7 +723,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
       DispatchQueue.main.async { [weak self] in
         guard let self, !self.disposed else { return }
         self.availableQualities = qualities
-        self.sendProgress()
+        self.sendProgress(forceFullTracks: true)
       }
     }.resume()
   }
@@ -675,7 +748,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     updateQualityMetrics()
     updateAvailableSubtitles()
     applySelectedSubtitle()
-    var payload = playbackPayload(event: "initialized")
+    var payload = fullPlaybackPayload(event: "initialized")
     payload["width"] = size.width
     payload["height"] = size.height
     sendEvent(payload)
@@ -754,20 +827,31 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
   }
 
   private func sendPlaybackEvent(_ event: String) {
-    sendEvent(playbackPayload(event: event))
+    sendEvent(slimPlaybackPayload(event: event))
   }
 
-  private func sendProgress() {
+  private func sendProgress(forceFullTracks: Bool = false) {
     updateQualityMetrics()
-    sendEvent(playbackPayload(event: "progress"))
+    if forceFullTracks {
+      lastDiagnosticsSentAt = Date()
+      sendEvent(fullPlaybackPayload(event: "progress"))
+      return
+    }
+    let now = Date()
+    let includeDiagnostics = now.timeIntervalSince(lastDiagnosticsSentAt) >= 5.0
+    if includeDiagnostics {
+      lastDiagnosticsSentAt = now
+    }
+    sendEvent(slimPlaybackPayload(event: "progress", includeDiagnostics: includeDiagnostics))
   }
 
-  private func playbackPayload(event: String) -> [String: Any] {
-    return [
+  private func slimPlaybackPayload(event: String, includeDiagnostics: Bool = false) -> [String: Any] {
+    var payload: [String: Any] = [
       "event": event,
       "position": milliseconds(from: player.currentTime()),
       "duration": milliseconds(from: playerItem.duration),
       "bufferedPosition": bufferedPositionMs(),
+      "hasFirstFrame": hasFirstFrame,
       "startupTime": startupTimeMs,
       "rebufferCount": rebufferCount,
       "rebufferDuration": currentRebufferDurationMs(),
@@ -775,20 +859,44 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
       "videoBitrate": videoBitrate,
       "observedBitrate": observedBitrate,
       "qualitySwitchCount": qualitySwitchCount,
-      "availableQualities": availableQualities,
-      "selectedQuality": selectedQuality,
       "playbackSpeed": playbackSpeed,
       "volume": volume,
       "isMuted": isMuted,
-      "availableSubtitles": availableSubtitles,
-      "selectedSubtitle": selectedSubtitle as Any,
-      "subtitleText": subtitleText,
-      "availableAudioTracks": availableAudioTracks,
-      "selectedAudioTrack": selectedAudioTrack as Any,
       "recoveryCount": recoveryCount,
       "lastRecoveryReason": lastRecoveryReason,
-      "diagnostics": playbackDiagnostics(),
     ]
+    if includeDiagnostics {
+      payload["diagnostics"] = playbackDiagnostics()
+    }
+    return payload
+  }
+
+  private func fullPlaybackPayload(event: String) -> [String: Any] {
+    var payload = slimPlaybackPayload(event: event, includeDiagnostics: true)
+    payload["availableQualities"] = availableQualities
+    payload["selectedQuality"] = selectedQuality
+    payload["availableSubtitles"] = availableSubtitles
+    payload["selectedSubtitle"] = selectedSubtitle as Any
+    payload["subtitleText"] = subtitleText
+    payload["availableAudioTracks"] = availableAudioTracks
+    payload["selectedAudioTrack"] = selectedAudioTrack as Any
+    return payload
+  }
+
+  private func handleItemFailure(_ error: NSError?) {
+    let category = classifyError(error)
+    let isDecoderOrRenderer = category == "decoder" || category == "renderer"
+    if isDecoderOrRenderer && !internalErrorRecoveryAttempted {
+      internalErrorRecoveryAttempted = true
+      if attemptRecovery(reason: "error:\(error?.domain ?? "playback")") {
+        return
+      }
+    }
+    sendError(
+      error,
+      category: category,
+      recoveryAttempted: isDecoderOrRenderer && internalErrorRecoveryAttempted
+    )
   }
 
   private func attemptRecovery(reason: String) -> Bool {
@@ -814,7 +922,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
         self?.player.rate = Float(self?.playbackSpeed ?? 1.0)
       }
       self?.requestVideoOutputNotification()
-      self?.sendProgress()
+      self?.sendProgress(forceFullTracks: true)
     }
     return true
   }
@@ -1102,21 +1210,92 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     return Int64(seconds * 1000)
   }
 
-  private func sendError(_ error: NSError?) {
-    sendEvent([
-      "event": "error",
-      "error": [
-        "code": error?.domain ?? "playback_error",
-        "message": error?.localizedDescription ?? "Playback failed.",
-        "details": [
-          "platform": "ios",
-          "domain": error?.domain as Any,
-          "code": error?.code as Any,
-          "userInfo": error?.userInfo.description as Any,
-          "diagnostics": playbackDiagnostics(),
-        ],
+  private func classifyError(_ error: NSError?) -> String {
+    if let lastLog = playerItem.errorLog()?.events.last {
+      let status = lastLog.errorStatusCode
+      if status == 401 || status == 403 || status == 410 || status == -12660 || status == -12661 {
+        return "expired"
+      }
+    }
+
+    var current: NSError? = error
+    var depth = 0
+    while let nsError = current, depth < 8 {
+      let domain = nsError.domain
+      let code = nsError.code
+      if domain == NSURLErrorDomain {
+        if code == NSURLErrorTimedOut {
+          return "timeout"
+        }
+        if [
+          NSURLErrorNotConnectedToInternet,
+          NSURLErrorCannotFindHost,
+          NSURLErrorCannotConnectToHost,
+          NSURLErrorNetworkConnectionLost,
+          NSURLErrorDNSLookupFailed,
+          NSURLErrorDataNotAllowed,
+          NSURLErrorInternationalRoamingOff,
+        ].contains(code) {
+          return "network"
+        }
+        return "source"
+      }
+      if domain == AVFoundationErrorDomain {
+        switch code {
+        case -11835: // AVErrorContentIsNotAuthorized
+          return "expired"
+        case -11821, -11833, -11839, -11855, -11864:
+          // AVErrorDecodeFailed, DecoderNotFound, DecoderTemporarilyUnavailable, UndecodableMediaData, FormatUnsupported
+          return "decoder"
+        case -11819: // AVErrorMediaServicesWereReset
+          return "renderer"
+        default:
+          break
+        }
+      }
+      if domain == "CoreMediaErrorDomain" {
+        if code == -12660 || code == -12661 {
+          return "expired"
+        }
+        if (-12920 ... -12900).contains(code) || code == -8969 {
+          return "decoder"
+        }
+      }
+      if let responseCode = nsError.userInfo["HTTPStatusCode"] as? Int {
+        return [401, 403, 410].contains(responseCode) ? "expired" : "source"
+      }
+      current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+      depth += 1
+    }
+
+    if let nsError = error {
+      if nsError.domain == AVFoundationErrorDomain || nsError.domain == "CoreMediaErrorDomain" {
+        return "source"
+      }
+    }
+    return "unknown"
+  }
+
+  private func sendError(_ error: NSError?, category: String, recoveryAttempted: Bool) {
+    var payload = fullPlaybackPayload(event: "error")
+    payload["error"] = [
+      "code": error?.domain ?? "playback_error",
+      "message": error?.localizedDescription ?? "Playback failed.",
+      "category": category,
+      "recoveryAttempted": recoveryAttempted,
+      "recoverySucceeded": false,
+      "details": [
+        "platform": "ios",
+        "category": category,
+        "recoveryAttempted": recoveryAttempted,
+        "recoverySucceeded": false,
+        "domain": error?.domain as Any,
+        "code": error?.code as Any,
+        "userInfo": error?.userInfo.description as Any,
+        "diagnostics": playbackDiagnostics(),
       ],
-    ])
+    ]
+    sendEvent(payload)
   }
 
   private func playbackDiagnostics() -> [String: Any] {
@@ -1139,6 +1318,8 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
       "assetIsReadable": asset.isReadable,
       "assetIsPlayable": asset.isPlayable,
       "sourceType": sourceType.platformValue,
+      "hasFirstFrame": hasFirstFrame,
+      "sourceGeneration": sourceGeneration,
       "hasCacheKey": !(cacheKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
       "hasHeaders": !videoHeaders.isEmpty,
       "hasAudioUrl": audioUrl != nil,
@@ -1191,6 +1372,7 @@ final class M3u8IosPlayer: NSObject, FlutterTexture, AVPlayerItemLegibleOutputPu
     guard !disposed, textureId >= 0 else { return }
     var event = payload
     event["playerId"] = textureId
+    event["sourceGeneration"] = sourceGeneration
     DispatchQueue.main.async { [weak self] in
       guard let self, !self.disposed else { return }
       self.eventSinkProvider()?(event)

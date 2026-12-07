@@ -9,6 +9,7 @@ import 'm3u8_subtitle_track.dart';
 class M3u8PlayerValue {
   const M3u8PlayerValue({
     this.isInitialized = false,
+    this.hasFirstFrame = false,
     this.isPlaying = false,
     this.isBuffering = false,
     this.isCompleted = false,
@@ -44,6 +45,7 @@ class M3u8PlayerValue {
   });
 
   final bool isInitialized;
+  final bool hasFirstFrame;
   final bool isPlaying;
   final bool isBuffering;
   final bool isCompleted;
@@ -100,6 +102,7 @@ class M3u8PlayerValue {
 
   M3u8PlayerValue copyWith({
     bool? isInitialized,
+    bool? hasFirstFrame,
     bool? isPlaying,
     bool? isBuffering,
     bool? isCompleted,
@@ -135,6 +138,7 @@ class M3u8PlayerValue {
   }) {
     return M3u8PlayerValue(
       isInitialized: isInitialized ?? this.isInitialized,
+      hasFirstFrame: hasFirstFrame ?? this.hasFirstFrame,
       isPlaying: isPlaying ?? this.isPlaying,
       isBuffering: isBuffering ?? this.isBuffering,
       isCompleted: isCompleted ?? this.isCompleted,
@@ -181,6 +185,7 @@ class M3u8PlayerValue {
   String toString() {
     return 'M3u8PlayerValue('
         'isInitialized: $isInitialized, '
+        'hasFirstFrame: $hasFirstFrame, '
         'isPlaying: $isPlaying, '
         'isBuffering: $isBuffering, '
         'isCompleted: $isCompleted, '
@@ -286,17 +291,61 @@ class M3u8Quality {
   String toString() => 'M3u8Quality($id, $label)';
 }
 
+enum M3u8ErrorCategory {
+  source,
+  network,
+  expired,
+  decoder,
+  renderer,
+  disposed,
+  timeout,
+  unknown;
+
+  String get platformValue => name;
+
+  static M3u8ErrorCategory fromPlatformValue(String? value) {
+    return switch (value?.toLowerCase()) {
+      'source' => M3u8ErrorCategory.source,
+      'network' => M3u8ErrorCategory.network,
+      'expired' => M3u8ErrorCategory.expired,
+      'decoder' => M3u8ErrorCategory.decoder,
+      'renderer' => M3u8ErrorCategory.renderer,
+      'disposed' => M3u8ErrorCategory.disposed,
+      'timeout' => M3u8ErrorCategory.timeout,
+      _ => M3u8ErrorCategory.unknown,
+    };
+  }
+}
+
 @immutable
 class M3u8PlayerError {
   const M3u8PlayerError({
     required this.code,
     required this.message,
     this.details,
+    this.category = M3u8ErrorCategory.unknown,
+    this.recoveryAttempted = false,
+    this.recoverySucceeded = false,
+    this.decoderMode,
   });
 
   final String code;
   final String message;
   final Object? details;
+  final M3u8ErrorCategory category;
+  final bool recoveryAttempted;
+  final bool recoverySucceeded;
+  final String? decoderMode;
+
+  bool get isDecoderOrRenderer =>
+      category == M3u8ErrorCategory.decoder ||
+      category == M3u8ErrorCategory.renderer;
+
+  bool get shouldRefreshSource =>
+      category == M3u8ErrorCategory.expired ||
+      category == M3u8ErrorCategory.source ||
+      category == M3u8ErrorCategory.network ||
+      category == M3u8ErrorCategory.timeout;
 
   @override
   String toString() => 'M3u8PlayerError($code, $message)';
